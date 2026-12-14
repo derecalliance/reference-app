@@ -3,7 +3,13 @@
 
 import type { ReactNode } from 'react'
 
-import { MAX_PROTOCOL_TIMEOUT_SECS, MIN_PROTOCOL_TIMEOUT_SECS, type AuthenticationMethod, type UnpairAck } from '../config'
+import {
+  MAX_PROTOCOL_TIMEOUT_SECS,
+  MIN_PROTOCOL_TIMEOUT_SECS,
+  type AuthenticationMethod,
+  type KeyRotation,
+  type UnpairAck,
+} from '../config'
 import { SECRET_CONFIG_DEFAULTS } from '../protocolDefaults'
 import type { SecretConfig } from '../types'
 import type { SecretSettingsDraft, SecretSettingsProblems } from './secretSettingsDraft'
@@ -47,7 +53,7 @@ function Field({ id, label, hint, error, children }: {
 
 /**
  * How this secret runs the protocol: its timeout, the unpair acknowledgement
- * policy, which incoming requests it answers without asking, and how it links
+ * policy, key rotation, which incoming requests it answers without asking, and how it links
  * channels to one person. Each secret holds its own, starting from the app's
  * defaults; the default option of each is marked.
  */
@@ -90,6 +96,23 @@ export function ProtocolSettingsSection({ draft, problems, onChange }: ProtocolS
         >
           <option value="required">{optionText('unpairAck', 'required', 'Required')}</option>
           <option value="not_required">{optionText('unpairAck', 'not_required', 'Not required')}</option>
+        </select>
+      </Field>
+
+      <Field
+        id="ss-key-rotation"
+        label="Key rotation"
+        hint="Whether channel keys move forward with each publish that reaches the threshold, so a key taken from a helper later cannot read earlier traffic. Only with peers that follow rotation; Required refuses to pair with any that do not."
+      >
+        <select
+          id="ss-key-rotation"
+          className="full-input settings-select"
+          value={protocol.keyRotation}
+          onChange={e => setProtocol({ keyRotation: e.target.value as KeyRotation })}
+        >
+          <option value="off">{optionText('keyRotation', 'off', 'Off')}</option>
+          <option value="preferred">{optionText('keyRotation', 'preferred', 'Preferred')}</option>
+          <option value="required">{optionText('keyRotation', 'required', 'Required')}</option>
         </select>
       </Field>
 

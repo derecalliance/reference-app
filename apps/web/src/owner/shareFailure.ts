@@ -40,10 +40,12 @@ const UNREACHABLE_MEMO = /send|transport|unreachable|dispatch|network|connect|re
 /**
  * Classify a failure from its status and memo.
  *
- * The library reports a peer that never answered as `ShareRejected` with
- * status `Fail` and memo `timeout`, and a request it could not dispatch with a
- * memo naming the transport — so the memo is what tells them apart from a
- * peer that actually refused (`Rejected`, or any other status it sent).
+ * A peer that never answered is recorded with the app's own "no answer" memo
+ * (the library reports it as `ShareRejected` with `reason: "TimedOut"`), and
+ * a request that could not be dispatched with a memo naming the transport —
+ * so the memo is what tells them apart from a peer that actually refused
+ * (`Rejected`, or any other status it sent). Records saved before SDK 1.0
+ * carry the library's `timeout` memo, which reads the same.
  */
 export function classifyShareFailure({ status, memo }: ShareFailureDetail): ShareFailureKind {
   if (status === StatusEnum.Rejected) return 'rejected'

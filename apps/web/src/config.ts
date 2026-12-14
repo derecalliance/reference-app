@@ -10,6 +10,8 @@
 // last-resort fallbacks used when the operator-supplied defaults
 // (`GET /api/v1/config`) cannot be fetched.
 
+import type { KeyRotation as SdkKeyRotation } from '@derec-alliance/web'
+
 /**
  * General protocol timeout, in **seconds**. The one timeout the wizard exposes:
  *
@@ -73,6 +75,18 @@ export const DEFAULT_AUTHENTICATION_METHOD: AuthenticationMethod = 'user'
 export type UnpairAck = 'required' | 'not_required'
 
 export const DEFAULT_UNPAIR_ACK: UnpairAck = 'not_required'
+
+/**
+ * Whether this secret moves its channel keys forward (SDK 1.0 shared-key
+ * rotation): `off` keeps each channel on its current key, `preferred` advances
+ * a helper channel one epoch per sharing round that meets the threshold when
+ * the helper follows rotation, and `required` also refuses to pair with a peer
+ * that does not. The SDK's own `KeyRotation`, fixed into the protocol instance
+ * when it is built. Off by default, as in the SDK.
+ */
+export type KeyRotation = SdkKeyRotation
+
+export const DEFAULT_KEY_ROTATION: KeyRotation = 'off'
 
 /**
  * FE-only UI preference: whether incoming Unpair requests from a peer are

@@ -35,7 +35,6 @@ function bagAt(current: number, ...previous: number[]): ItemBag {
 const auto: PublishPolicy = {
   defaultThreshold: 2,
   defaultWeights: {},
-  helperRetention: { mode: 'latestCommitted' },
   proofCleanup: { mode: 'auto', criterion: 'lastN', n: 1 },
 }
 
@@ -113,12 +112,7 @@ describe('automatic cleanup never deletes the version that just landed (review C
   it('keeps a mirrored version the bag has not caught up with yet', async () => {
     await seedProofs(1, 2)
     // The bag still says v1: the mirrored v2 is committed to it later, after a network call.
-    const followHelpers: PublishPolicy = {
-      ...auto,
-      helperRetention: { mode: 'latestCommitted' },
-      proofCleanup: { mode: 'auto', criterion: 'retention' },
-    }
-    const r = new SecretRuntime(secret({ itemBag: bagAt(1), publishPolicy: followHelpers }), deps())
+    const r = new SecretRuntime(secret({ itemBag: bagAt(1), publishPolicy: auto }), deps())
 
     r.applyEvent(r.state().secret, {
       type: 'ReplicaSecretInstalled',
@@ -133,6 +127,28 @@ describe('automatic cleanup never deletes the version that just landed (review C
     await r.withLock(async () => {})
 
     expect(versionsLeft()).toContain(2)
+  })
+})
+
+describe('a cleanup saved as "follow what helpers keep"', () => {
+  beforeEach(() => localStorage.clear())
+
+  /**
+   * The library chooses the version helpers keep (SDK 1.0.0-alpha.5), so the
+   * app cannot follow it; the saved setting reads as manual.
+   */
+  it('deletes nothing on its own', async () => {
+    await seedProofs(1, 2, 3)
+    const saved = { ...auto, helperRetention: { mode: 'latestCommitted' }, proofCleanup: { mode: 'auto', criterion: 'retention' } }
+    const r = new SecretRuntime(
+      secret({ itemBag: bagAt(3, 2, 1), publishPolicy: saved as unknown as PublishPolicy }),
+      deps(),
+    )
+
+    r.commit(r.applyEvent(r.state().secret, { type: 'SharingComplete', version: 3, confirmed_count: 2, failed_count: 0, threshold_met: true } as DeRecEvent))
+    await r.withLock(async () => {})
+
+    expect(versionsLeft()).toEqual([3, 2, 1])
   })
 })
 

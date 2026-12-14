@@ -10,12 +10,9 @@ import type { BagVersion, PairedParticipant, PublishedRound, ItemBag, Item } fro
 import { RemoveItemModal } from './RemoveItemModal'
 import { ItemBagPanel } from './ItemBagPanel'
 
-/** A publish dialog's starting point: threshold 2, every helper at 1, keep the newest committed version. */
+/** A publish dialog's starting point: threshold 2, every helper at 1. */
 const PUBLISH_CONTEXT: PublishContext = {
-  policy: { defaultThreshold: 2, defaultWeights: {}, helperRetention: { mode: 'latestCommitted' }, proofCleanup: { mode: 'manual' } },
-  committedVersions: [],
-  openVersions: [],
-  preview: { kept: null, dropped: [] },
+  policy: { defaultThreshold: 2, defaultWeights: {}, proofCleanup: { mode: 'manual' } },
 }
 
 const seed: Item = { id: 'aa', name: 'Seed', data: 'one two' }
@@ -83,6 +80,7 @@ function renderPanel(onRemoveItem: (s: Item) => void, publishDisabledReason: str
         pendingRounds={[]}
         onVerify={async () => ({ failedChannelIds: [] })}
         onAddItem={() => {}}
+        onSetRecognitionMessage={() => {}}
         onRemoveItem={onRemoveItem}
         publishDisabledReason={publishDisabledReason}
         onRepublish={() => {}}
@@ -151,7 +149,7 @@ describe('RemoveItemModal', () => {
     await act(async () => buttonWithText('Remove Item').click())
 
     // The owner's publish choice travels with the removal: the default kept version.
-    expect(onRemove).toHaveBeenCalledWith('bb', { keep: null })
+    expect(onRemove).toHaveBeenCalledWith('bb')
     expect(host.textContent).toContain('0 of 1 confirmed')
   })
 

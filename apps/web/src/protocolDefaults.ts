@@ -6,6 +6,7 @@ import {
   DEFAULT_AUTO_ACCEPT_STORE_SHARE_REQUESTS,
   DEFAULT_AUTO_ACCEPT_UNPAIR_REQUESTS,
   DEFAULT_AUTO_ACCEPT_VERIFY_SHARE_REQUESTS,
+  DEFAULT_KEY_ROTATION,
   DEFAULT_PROTOCOL_TIMEOUT_SECS,
   DEFAULT_UNPAIR_ACK,
   type ServerDefaults,
@@ -148,6 +149,7 @@ export const SECRET_CONFIG_DEFAULTS: SecretConfig = {
   protocolTimeoutSecs: DEFAULT_PROTOCOL_TIMEOUT_SECS,
   authenticationMethod: DEFAULT_AUTHENTICATION_METHOD,
   unpairAck: DEFAULT_UNPAIR_ACK,
+  keyRotation: DEFAULT_KEY_ROTATION,
   autoAcceptUnpairRequests: DEFAULT_AUTO_ACCEPT_UNPAIR_REQUESTS,
   autoAcceptStoreShareRequests: DEFAULT_AUTO_ACCEPT_STORE_SHARE_REQUESTS,
   autoAcceptVerifyShareRequests: DEFAULT_AUTO_ACCEPT_VERIFY_SHARE_REQUESTS,
@@ -171,6 +173,7 @@ export function resolveSecretConfig(overrides: SecretConfigOverrides): SecretCon
     protocolTimeoutSecs: overrides.protocolTimeoutSecs ?? base.protocolTimeoutSecs,
     authenticationMethod: overrides.authenticationMethod ?? base.authenticationMethod,
     unpairAck: overrides.unpairAck ?? base.unpairAck,
+    keyRotation: overrides.keyRotation ?? base.keyRotation,
     autoAcceptUnpairRequests:
       overrides.autoAcceptUnpairRequests ?? base.autoAcceptUnpairRequests,
     autoAcceptStoreShareRequests:

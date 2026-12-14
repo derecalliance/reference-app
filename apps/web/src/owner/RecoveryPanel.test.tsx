@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PairedParticipant, RecoveredSecret, RecoveredSecretReplica, ItemBag, Secret } from '../types'
 import { secret } from '../secret/testSecret'
 import { RecoveryPanel } from './RecoveryPanel'
+import { toBase64Url } from '../derecApi'
 
 let host: HTMLDivElement
 let root: Root
@@ -177,18 +178,16 @@ describe('restore or join (SDK 0.0.9)', () => {
     expect(host.textContent).toContain('not a provisioned helper on this node')
   })
 
-  it('keeps Join through usable but ties it to the known SDK limitation (review I5)', () => {
+  it('offers Join through without a limitation warning', () => {
     render(secret({ recoveredSecrets: [recovered([
       { replicaId: '1', role: 'Source', name: 'Old laptop' },
       { replicaId: '2', role: 'Destination', name: 'Phone' },
     ])] }))
 
     act(() => button('Join group…')?.click())
-    const through = button('Join through Phone')
-    const note = host.querySelector(`#${through?.getAttribute('aria-describedby')}`)
 
-    expect(through?.disabled).toBe(false)
-    expect(note?.textContent).toContain('SDK 0.0.9 limitation')
+    expect(button('Join through Phone')?.disabled).toBe(false)
+    expect(host.textContent).not.toContain('limitation')
   })
 
   it('offers only restore when the group has no other member', () => {
@@ -198,3 +197,54 @@ describe('restore or join (SDK 0.0.9)', () => {
   })
 })
 
+
+describe('recognition message', () => {
+  const utf8 = (text: string) => new TextEncoder().encode(text)
+
+  function recovered(items: RecoveredSecret['snapshot']['items']): RecoveredSecret {
+    return { secretId: '77', version: 3, label: 'DeRec Secret', restored: false, snapshot: { helpers: [], items } }
+  }
+
+  const messageItem = {
+    id: toBase64Url(utf8('recognition_message')),
+    name: 'Recognition message',
+    data: toBase64Url(utf8('I love power metal')),
+  }
+  const button = (name: string) => Array.from(host.querySelectorAll('button')).find(b => b.textContent?.trim() === name)
+
+  it('shows the message and recovers only once the owner confirms it is theirs', async () => {
+    const restore = vi.fn(async () => {})
+    act(() =>
+      root.render(
+        <RecoveryPanel
+          secret={secret({ recoveredSecrets: [recovered([messageItem])] })}
+          onRequestDiscovery={async () => {}}
+          onRecover={async () => {}}
+          onRestoreFromBag={restore}
+          onJoinGroup={() => {}}
+          onJoinThrough={async () => {}}
+        />,
+      ),
+    )
+
+    expect(host.querySelector('.recognition-message-quote')?.textContent).toBe('I love power metal')
+
+    act(() => button('Recover')?.click())
+    expect(button('Recover from bag')?.disabled).toBe(true)
+
+    const confirm = host.querySelector<HTMLInputElement>('.modal input[type="checkbox"]')
+    act(() => confirm?.click())
+    expect(button('Recover from bag')?.disabled).toBe(false)
+
+    await act(async () => button('Recover from bag')?.click())
+    expect(restore).toHaveBeenCalledWith(expect.objectContaining({ secretId: '77' }))
+  })
+
+  it('warns, without blocking, when the recovered secret carries no message', () => {
+    render(secret({ recoveredSecrets: [recovered([])] }))
+
+    expect(host.textContent).toContain('carries no recognition message')
+    act(() => button('Recover')?.click())
+    expect(button('Recover from bag')?.disabled).toBe(false)
+  })
+})

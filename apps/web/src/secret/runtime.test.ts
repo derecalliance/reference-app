@@ -46,7 +46,7 @@ describe('SecretRuntime.removeItem', () => {
       .mockResolvedValue({ version: 3, participants: [], replicaTargets: [], threshold: 2 })
 
     await expect(r.removeItem('aa')).resolves.toEqual({ version: 3, recipientIds: [], threshold: 2 })
-    expect(protect).toHaveBeenCalledWith([items[1]], { keep: null })
+    expect(protect).toHaveBeenCalledWith([items[1]])
   })
 
   it('refuses an item that is not in the current version, publishing nothing', async () => {

@@ -140,10 +140,11 @@ pub struct ActorSettings {
 }
 
 impl ActorSettings {
-    /// Settings for a new actor, with a freshly drawn `replica_id`.
+    /// Settings for a new actor, with a freshly drawn `replica_id`. Never `0`,
+    /// which the protocol reserves as the absent value.
     pub fn fresh(timeout_secs: u32, unpair_ack: UnpairAck) -> Self {
         Self {
-            replica_id: rand::random::<u64>(),
+            replica_id: rand::Rng::gen_range(&mut rand::thread_rng(), 1..=u64::MAX),
             timeout_secs,
             unpair_ack,
         }

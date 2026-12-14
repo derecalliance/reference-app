@@ -16,7 +16,7 @@ function entry(state: SecretEntry['state'], failure: string | null = null): Secr
     bagVersion: null,
     replicaCount: 0,
     attention: 0,
-    notifications: [],
+    activity: [],
   }
 }
 

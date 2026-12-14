@@ -21,10 +21,10 @@ use super::instances::InstanceMap;
 use super::protocol::{build_protocol, rebuild_with_stores, ActorProtocol, ProtocolConfig};
 use super::{MAX_REPLICA_INSTANCES, PENDING_CHANNEL_TTL_SECS};
 use crate::infrastructure::routing::ChannelRouter;
-use crate::models::{ChannelSummary, EnvelopeMeta, Role, Side, UnpairAck};
+use crate::models::{ChannelSummary, EnvelopeMeta, Role, Side, UnpairAck, UnpairedContact};
 use crate::repositories::helper_channels::HelperChannelIndex;
+use crate::repositories::protocol_index::ProtocolIndexRepository;
 use crate::repositories::seen_messages::SeenMessageRepository;
-use crate::repositories::sharing_rounds::SharingRoundRepository;
 
 /// How often each actor advances its own time-driven state.
 ///
@@ -122,6 +122,14 @@ async fn held_channels_of(protocol: &ActorProtocol, secret_id: u64) -> Option<He
             for member in &members {
                 ids.push(member.channel_id.0);
                 endpoint.insert(member.channel_id.0);
+                // SDK 0.1.0: a joiner keeps the pairing channel a member
+                // handed the group over on, and its key, until that member
+                // reaches it on the group channel. A copy the member sends
+                // there meanwhile must still route here.
+                if let Some(handover) = member.handover_channel {
+                    ids.push(handover.0);
+                    endpoint.insert(handover.0);
+                }
             }
         }
         Err(e) => {
@@ -199,50 +207,21 @@ fn events_of(result: &Result<Vec<DeRecEvent>, ProcessError>) -> &[DeRecEvent] {
     }
 }
 
-/// Persist how every sharing round in `events` ended, for
-/// [`DeRecShareStore::keep_version`](derec_library::protocol::DeRecShareStore::keep_version)
-/// to answer from.
+/// Forget the contacts `actor_id` minted that are past their lifetime
+/// ([`PENDING_CHANNEL_TTL_SECS`], the same one their routes have).
 ///
-/// Called inside the async half of a handler, before the instance is put back:
-/// the next round this instance starts asks `keep_version` first, and recording
-/// the outcome before anything else can borrow the instance is what guarantees
-/// that round sees it. `handle_events` runs too late for that guarantee.
-///
-/// A failed write is logged and otherwise ignored. It costs nothing unsafe: a
-/// version with no recorded outcome may be the latest committed one, so
-/// `keep_version` keeps it, as it would a committed round.
-async fn record_round_outcomes(
-    rounds: &dyn SharingRoundRepository,
-    actor_id: &Uuid,
-    secret_id: u64,
-    events: &[DeRecEvent],
-) {
-    for event in events {
-        let DeRecEvent::SharingComplete {
-            version,
-            threshold_met,
-            ..
-        } = event
-        else {
-            continue;
-        };
-        if let Err(e) = rounds
-            .record(actor_id, secret_id, *version, *threshold_met)
-            .await
-        {
-            warn!(
-                secret_id = secret_id,
-                version = version,
-                error = %e,
-                "could not record a sharing round's outcome; helpers will keep it as if committed"
-            );
-        }
+/// A failure is logged and otherwise harmless: a restart reads only contacts
+/// still inside their lifetime, and the next tick tries again.
+async fn forget_expired_contacts(index: &dyn ProtocolIndexRepository, actor_id: &Uuid) {
+    let ttl = i64::try_from(PENDING_CHANNEL_TTL_SECS).unwrap_or(i64::MAX);
+    let before = crate::utils::time::now_unix_secs().saturating_sub(ttl);
+    if let Err(e) = index.forget_contacts_before(actor_id, before).await {
+        warn!(actor_id = %actor_id, error = %e, "could not forget expired contacts");
     }
 }
 
 /// What a provisioned actor shares with the rest of the node: the indexes it
-/// keeps current as its channels change, and where it records how each
-/// sharing round ended. Narrow on purpose — an actor never sees the services
+/// keeps current as its channels and instances change. Narrow on purpose — an actor never sees the services
 /// or the HTTP layer.
 #[derive(Clone)]
 pub struct ActorDependencies {
@@ -250,8 +229,9 @@ pub struct ActorDependencies {
     pub channel_router: Arc<ChannelRouter>,
     /// The roster's index of the channels each helper holds.
     pub helper_channels: Arc<dyn HelperChannelIndex>,
-    /// How each sharing round ended, for the share store's `keep_version`.
-    pub sharing_rounds: Arc<dyn SharingRoundRepository>,
+    /// The app's record of the instances each actor runs and the contacts it
+    /// minted, read back when the node restarts.
+    pub protocol_index: Arc<dyn ProtocolIndexRepository>,
     /// The envelopes each actor sent or accepted, kept across restarts — see
     /// [`ReplayGuard`](crate::infrastructure::replay::ReplayGuard).
     pub seen_messages: Arc<dyn SeenMessageRepository>,
@@ -361,6 +341,30 @@ impl ProvisionedActor {
         }
     }
 
+    /// Forget the contact whose pairing just completed on `pairing_channel_id`,
+    /// so a restart does not restore its route. Nothing to forget when this
+    /// actor did not mint it.
+    ///
+    /// A failure is logged: the row then expires with the contact's lifetime,
+    /// and until then a restart restores a route nobody will use.
+    fn forget_contact(&self, pairing_channel_id: u64, ctx: &mut Context<Self>) {
+        let index = Arc::clone(&self.deps.protocol_index);
+        let actor_id = self.actor_id;
+        ctx.spawn(
+            async move {
+                if let Err(e) = index.forget_contact(&actor_id, pairing_channel_id).await {
+                    warn!(
+                        actor_id = %actor_id,
+                        channel_id = pairing_channel_id,
+                        error = %e,
+                        "could not forget a contact that paired"
+                    );
+                }
+            }
+            .into_actor(self),
+        );
+    }
+
     /// Whether the backstop has stopped retrying this channel.
     fn auto_confirm_exhausted(&self, secret_id: u64, channel_id: u64) -> bool {
         self.auto_confirm_failures
@@ -433,6 +437,7 @@ impl ProvisionedActor {
                     // store-catch-up cleanup can never see it and remove it —
                     // this is the only path that ever will.
                     self.instances.unpin_channel(pairing_channel_id.0);
+                    self.forget_contact(pairing_channel_id.0, ctx);
                     // The per-instance index above routes *within* this actor;
                     // this one routes *to* it, and only gRPC ingress reads it.
                     self.deps.channel_router.rotate(
@@ -484,6 +489,24 @@ impl ProvisionedActor {
                         }
                         Role::Owner => {}
                     }
+                }
+
+                // A peer's stored protocol version rose (SDK 1.0): which 1.0
+                // behaviours the library uses toward it follows from this.
+                DeRecEvent::PeerVersionChanged {
+                    channel_id,
+                    replica_id,
+                    from,
+                    to,
+                } => {
+                    info!(
+                        actor_id = %self.actor_id,
+                        channel_id = channel_id.0,
+                        replica_id = ?replica_id,
+                        from = %from,
+                        to = %to,
+                        "peer protocol version changed"
+                    );
                 }
 
                 DeRecEvent::ReplicaPaired {
@@ -768,7 +791,10 @@ impl ProvisionedActor {
                     );
                 }
 
-                DeRecEvent::Unpaired { channel_id } => {
+                DeRecEvent::Unpaired {
+                    channel_id,
+                    acknowledged,
+                } => {
                     let cid = channel_id.0.to_string();
                     // Drop the channel from the per-actor index so the roster
                     // enrichment stops reporting this actor as paired on a
@@ -780,6 +806,7 @@ impl ProvisionedActor {
                     info!(
                         actor_id = %self.actor_id,
                         channel_id = channel_id.0,
+                        acknowledged,
                         "channel torn down via unpair flow"
                     );
                 }
@@ -895,15 +922,15 @@ impl Handler<TickMsg> for ProvisionedActor {
         // Only helpers confirm their own fingerprints, so only they need the
         // backstop below. Captured here because the async block has no `self`.
         let auto_confirms = self.role == Role::Helper;
-        let rounds = Arc::clone(&self.deps.sharing_rounds);
         let actor_id = self.actor_id;
+        let index = Arc::clone(&self.deps.protocol_index);
 
         Box::pin(
             async move {
+                forget_expired_contacts(index.as_ref(), &actor_id).await;
                 let mut done = Vec::with_capacity(borrowed.len());
                 for (secret_id, mut protocol) in borrowed {
                     let events = protocol.tick().await;
-                    record_round_outcomes(rounds.as_ref(), &actor_id, secret_id, &events).await;
                     let swept = protocol
                         .remove_expired_channels(PENDING_CHANNEL_TTL_SECS)
                         .await;
@@ -992,6 +1019,9 @@ pub enum ActorError {
     Busy,
     #[error(transparent)]
     Protocol(#[from] derec_library::Error),
+    /// What the call created could not be recorded in the app's index.
+    #[error("could not record what the call created: {0}")]
+    Index(#[from] crate::repositories::RepositoryError),
 }
 
 /// Incoming protocol bytes from a peer, routed to the instance that owns the
@@ -1505,8 +1535,6 @@ impl ProvisionedActor {
             );
         }
         let secret_id = owner;
-        let rounds = Arc::clone(&self.deps.sharing_rounds);
-        let actor_id = self.actor_id;
         let replay_guard = Arc::clone(&self.config.replay_guard);
 
         Box::pin(
@@ -1515,8 +1543,6 @@ impl ProvisionedActor {
                 if result.is_ok() {
                     replay_guard.remember(&bytes);
                 }
-                record_round_outcomes(rounds.as_ref(), &actor_id, secret_id, events_of(&result))
-                    .await;
                 let channel_ids = held_channels_of(&protocol, secret_id).await;
                 (protocol, result, channel_ids)
             }
@@ -1692,13 +1718,25 @@ impl Handler<CreateContactMsg> for ProvisionedActor {
         };
         let contact_mode = msg.contact_mode;
         let nonce = msg.nonce;
+        let actor_id = self.actor_id;
+        let index = Arc::clone(&self.deps.protocol_index);
 
         Box::pin(
             async move {
-                let result = protocol
+                let mut result = protocol
                     .create_contact(None, contact_mode, nonce)
                     .await
                     .map_err(ActorError::from);
+                if let Ok(contact) = &result {
+                    let minted = UnpairedContact {
+                        secret_id,
+                        channel_id: contact.channel_id,
+                        minted_at: crate::utils::time::now_unix_secs(),
+                    };
+                    if let Err(e) = index.record_contact(&actor_id, minted).await {
+                        result = Err(e.into());
+                    }
+                }
                 let channel_ids = held_channels_of(&protocol, secret_id).await;
                 (protocol, result, channel_ids)
             }
@@ -1734,15 +1772,10 @@ impl Handler<StartFlowMsg> for ProvisionedActor {
         };
         let secret_id = protocol.secret_id();
         let flow = msg.flow;
-        let rounds = Arc::clone(&self.deps.sharing_rounds);
-        let actor_id = self.actor_id;
 
         Box::pin(
             async move {
                 let result = protocol.start(flow).await.map_err(ActorError::from);
-                if let Ok(events) = &result {
-                    record_round_outcomes(rounds.as_ref(), &actor_id, secret_id, events).await;
-                }
                 let channel_ids = held_channels_of(&protocol, secret_id).await;
                 (protocol, result, channel_ids)
             }
@@ -2158,16 +2191,12 @@ impl Handler<AnnounceTransportsMsg> for ProvisionedActor {
             .map(crate::models::Transport::to_proto)
             .collect();
         let actor_id = self.actor_id;
-        let rounds = Arc::clone(&self.deps.sharing_rounds);
 
         Box::pin(
             async move {
                 let mut done = Vec::with_capacity(borrowed.len());
                 for (secret_id, mut protocol) in borrowed {
                     let result = announce_on(&mut protocol, secret_id, &own_transports).await;
-                    if let Ok(events) = &result {
-                        record_round_outcomes(rounds.as_ref(), &actor_id, secret_id, events).await;
-                    }
                     done.push((secret_id, protocol, result));
                 }
                 done
@@ -2258,40 +2287,7 @@ fn count_announcement(events: &[DeRecEvent]) -> AnnounceReport {
 mod tests {
     use super::*;
 
-    use crate::models::{Transport, TransportProtocol, UnpairAck};
-    use crate::repositories::sharing_rounds::SqlSharingRoundRepository;
-    use derec_library::protocol::DeRecShareStore;
-
-    const SECRET_ID: u64 = 0xA1;
     const CHANNEL_ID: u64 = 0xC0FFEE;
-
-    /// A private in-memory database per test. A shared one would let two tests
-    /// see each other's rows.
-    async fn pool() -> sqlx::AnyPool {
-        crate::infrastructure::db::connect("sqlite::memory:")
-            .await
-            .expect("an in-memory database always connects")
-    }
-
-    fn config(pool: sqlx::AnyPool) -> ProtocolConfig {
-        ProtocolConfig {
-            secret_id: SECRET_ID,
-            own_transports: vec![Transport {
-                protocol: TransportProtocol::Https,
-                uri: "http://localhost:5000/derec/00000000-0000-0000-0000-000000000001".to_owned(),
-            }],
-            communication_info: HashMap::from([("name".to_owned(), "Alex".to_owned())]),
-            timeout_secs: 300,
-            unpair_ack: UnpairAck::Required,
-            threshold: 2,
-            replica_id: Some(0xAB),
-            http_client: reqwest::Client::new(),
-            pool,
-            actor_id: uuid::Uuid::new_v4(),
-            local_delivery: None,
-            replay_guard: Default::default(),
-        }
-    }
 
     /// The retry budget for an inbound message must outlast one outbound
     /// delivery at the HTTP client's 15 s timeout, or a message behind one
@@ -2307,14 +2303,10 @@ mod tests {
     }
 
     /// A failing `process()` still carries the rounds its timeout sweep
-    /// settled (SDK 0.0.7), and those are the only report of them there will
-    /// be. If the inbound path dropped them with the error, the round's outcome
-    /// would never be recorded, and the next `keep_version` would keep a
-    /// round that fell short as if it might have committed.
-    #[actix_rt::test]
-    async fn a_failed_process_still_records_the_rounds_it_settled() {
-        let config = config(pool().await);
-        let protocol = build_protocol(&config).expect("the baseline config builds");
+    /// settled, and those are the only report of them there will be, so the
+    /// inbound path hands them on with the error.
+    #[test]
+    fn a_failed_process_still_hands_on_the_rounds_it_settled() {
         let settled = DeRecEvent::SharingComplete {
             version: 1,
             confirmed_count: 2,
@@ -2331,19 +2323,6 @@ mod tests {
         assert!(
             matches!(events, [DeRecEvent::SharingComplete { version: 1, .. }]),
             "the events settled before the failure must be handed on: {events:?}"
-        );
-
-        let rounds = SqlSharingRoundRepository::new(config.pool.clone());
-        record_round_outcomes(&rounds, &config.actor_id, SECRET_ID, events).await;
-
-        assert_eq!(
-            protocol
-                .share_store
-                .keep_version(SECRET_ID, 2)
-                .await
-                .expect("readable"),
-            0,
-            "the round that fell short, settled by the failing call, must not be kept"
         );
     }
 }

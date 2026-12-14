@@ -3,7 +3,7 @@
 
 import type { CorruptionReason as SdkCorruptionReason } from '@derec-alliance/web'
 
-import type { AuthenticationMethod, UnpairAck } from './config'
+import type { AuthenticationMethod, KeyRotation, UnpairAck } from './config'
 import type { PublishPolicy } from './owner/publishPolicy'
 import type { HelperFault } from './helperFaults'
 import type { VerificationSchedule } from './owner/verificationSchedule'
@@ -386,7 +386,7 @@ export interface RecoveryProgress {
   corrupted?: { channelId: string; reason: CorruptionReason }[]
   /**
    * Helpers that did not answer within `GET_SHARE_RESPONSE_SECS`, which the
-   * library reports as `RecoverSecretFailed` with error `"timeout"` before it
+   * library reports as `RecoverSecretFailed` with `reason: "TimedOut"` before it
    * decides on the shares in hand.
    */
   timedOut?: string[]
@@ -489,22 +489,80 @@ export interface AutoVerificationResult {
 }
 
 /**
- * `critical` stays flagged on the header bell until read; `info` is a record
- * of what happened.
+ * `critical` stays flagged on the header bell until read — a failure, a
+ * timeout, a counterparty that needs the owner; `info` is an answer worth
+ * hearing about — an acknowledgement the owner was waiting on.
  */
-export type NotificationSeverity = 'info' | 'critical'
+export type AlertSeverity = 'info' | 'critical'
 
-/** One thing this secret told the owner — see `Secret.notifications`. */
-export interface SecretNotification {
-  id: string
-  /** When it was raised (ms since the epoch). */
+/** What an activity is about — the Activity tab's grouping and filter. */
+export type ActivityKind =
+  | 'pairing'
+  | 'unpairing'
+  | 'publishing'
+  | 'verification'
+  | 'recovery'
+  | 'replica'
+  | 'helping'
+  | 'identity'
+  | 'protocol'
+
+/**
+ * Where an activity stands. `attention` is finished but not as hoped — a
+ * helper that never acknowledged, a round that reached its threshold without
+ * everyone — and `failed` did not achieve what it set out to.
+ */
+export type ActivityStatus = 'in_progress' | 'done' | 'attention' | 'failed'
+
+/** How one counterparty of an activity answered. */
+export type ActivityPartyState = 'waiting' | 'ok' | 'refused' | 'timeout' | 'failed'
+
+/** One counterparty of an activity — a helper asked, a replica synced. */
+export interface ActivityParty {
+  /** The channel it was reached on, or the replica id; what updates match on. */
+  ref: string
+  name: string
+  state: ActivityPartyState
+  /** Its memo, or why it failed. */
+  note?: string
+}
+
+/**
+ * The part of an activity the header bell shows: present only on the
+ * activities a counterparty's answer, a timeout or a failure made worth
+ * telling the owner about.
+ */
+export interface ActivityAlert {
+  severity: AlertSeverity
+  read: boolean
+  /** When it was raised (ms since the epoch) — later than `at` for an activity that ran a while. */
   at: number
-  severity: NotificationSeverity
+}
+
+/** The owner-page tab an activity links to, from its row. */
+export type ActivityLink = 'secrets' | 'participants' | 'recovery' | 'replicas' | 'shares' | 'settings'
+
+/** One thing that happened to this secret — see `Secret.activity`. */
+export interface SecretActivity {
+  id: string
+  /** When it started (ms since the epoch). */
+  at: number
+  /** When it last changed. */
+  updatedAt: number
+  kind: ActivityKind
+  status: ActivityStatus
   title: string
   detail?: string
-  read: boolean
-  /** The owner-page tab it is about, linked from the Notifications tab. */
-  link?: 'secrets'
+  /**
+   * What later events find an activity still in progress by — `unpair:<channel>`,
+   * `publish:v4`. Only an `in_progress` activity is matched, so the next
+   * unpair of the same channel starts a row of its own.
+   */
+  key?: string
+  /** Each counterparty involved, and how it answered. */
+  parties?: ActivityParty[]
+  alert?: ActivityAlert
+  link?: ActivityLink
 }
 
 /**
@@ -606,10 +664,13 @@ export interface Secret {
   /** How the last scheduled verification ended. Absent before the first one. */
   lastAutoVerification?: AutoVerificationResult
   /**
-   * What this secret told the owner, newest first: the Notifications tab and the
-   * header bell. Absent before the first.
+   * What happened to this secret, newest first: the Activity tab. The entries
+   * carrying an `alert` are what the header bell lists. Absent before the first.
+   *
+   * Records saved before it existed carry `notifications` instead;
+   * `secretPersistence` turns each into an activity on load.
    */
-  notifications?: SecretNotification[]
+  activity?: SecretActivity[]
   /**
    * Protect rounds dispatched but not yet resolved, oldest first, each with the
    * bag version it will commit. Several can be open at once — an item added
@@ -774,6 +835,12 @@ export interface SecretConfig {
    * agree on the semantics.
    */
   unpairAck: UnpairAck
+  /**
+   * Shared-key rotation (SDK 1.0): `off`, `preferred` or `required`. Threaded
+   * into the WASM builder (`withKeyRotation`) and fixed into the instance
+   * when it is built; advertised to peers at pairing.
+   */
+  keyRotation: KeyRotation
   /**
    * FE-only UI preference: when `true`, incoming Unpair requests from a peer
    * are auto-accepted; when `false`, the Owner sees a confirmation modal.

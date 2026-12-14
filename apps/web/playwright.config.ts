@@ -111,7 +111,12 @@ export default defineConfig({
         //
         // Restart survival is proven in `tests/persistence.rs`, over a real
         // file; nothing here needs state to outlive the process.
-        DEREC_DATABASE_URL: 'sqlite::memory:',
+        //
+        // `E2E_DATABASE_URL` swaps in another engine for a whole run — an
+        // empty Postgres database runs every flow through the protocol stores
+        // a Postgres node uses (`derec-postgres-sqlx`). It must be empty: the
+        // specs assume a node that has never been set up.
+        DEREC_DATABASE_URL: process.env.E2E_DATABASE_URL ?? 'sqlite::memory:',
       },
       // Cold `cargo run` on a clean target/ is slow; a warm one is instant.
       timeout: 300_000,

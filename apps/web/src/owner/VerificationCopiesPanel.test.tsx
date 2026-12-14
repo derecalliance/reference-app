@@ -13,7 +13,6 @@ const context: CleanupContext = {
   usage: [4, 3, 2, 1].map(version => ({ version, copies: 2, bytes: 1500 })),
   floor: { latest: 4, open: [] },
   criterion: { kind: 'lastN', n: 2 },
-  helperKeep: 3,
   helperChannels: 3,
 }
 
@@ -84,15 +83,18 @@ describe('VerificationCopiesPanel', () => {
     expect(host.querySelector('[aria-label="Delete the verification copies of v4"]')).toBeNull()
   })
 
-  it('shows whether each version is in the history and whether helpers still keep it', () => {
+  /**
+   * The library chooses the version helpers keep (SDK 1.0.0-alpha.5), so this
+   * device cannot say which earlier version they still hold.
+   */
+  it('shows whether each version is in the history, and no claim about what helpers keep', () => {
     render(context)
 
     expect(rowOf(3).cells[2].textContent).toBe('Yes')
     expect(rowOf(1).cells[2].textContent).toBe('No')
     expect(rowOf(3).cells[3].textContent).toBe('2 of 3 helpers')
-    expect(rowOf(3).cells[5].textContent).toBe('Yes')
-    expect(rowOf(2).cells[5].textContent).toBe('No')
-    expect(rowOf(3).cells[6].textContent).toBe('1/2')
+    expect(rowOf(3).cells[5].textContent).toBe('1/2')
+    expect(host.querySelector('thead')?.textContent).not.toContain('Helpers keep it')
   })
 
   it('selects by the secret\'s rule, and deletes the selection after confirming', async () => {
@@ -121,7 +123,7 @@ describe('VerificationCopiesPanel', () => {
   })
 
   it('says there is nothing here before any version committed', () => {
-    render({ usage: [], floor: null, criterion: { kind: 'retention', keep: null }, helperKeep: null, helperChannels: 0 })
+    render({ usage: [], floor: null, criterion: { kind: 'lastN', n: 3 }, helperChannels: 0 })
 
     expect(host.textContent).toContain('No verification copies on this device yet')
   })

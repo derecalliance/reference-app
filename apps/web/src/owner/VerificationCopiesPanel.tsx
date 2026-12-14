@@ -51,7 +51,7 @@ export function VerificationCopiesPanel({
   onDelete,
   onOpenSettings,
 }: VerificationCopiesPanelProps) {
-  const { usage, floor, criterion, helperKeep, helperChannels } = context
+  const { usage, floor, criterion, helperChannels } = context
   const [selected, setSelected] = useState<number[]>([])
   const [pendingDelete, setPendingDelete] = useState<number[] | null>(null)
   const [status, setStatus] = useState<DeleteStatus>({ kind: 'idle' })
@@ -120,7 +120,7 @@ export function VerificationCopiesPanel({
               className="secondary small"
               onClick={() => setSelected(cleanupCandidates(usage, floor, criterion))}
               disabled={deleting}
-              title={`Select what the secret’s rule would delete: ${ruleText(criterion.kind, criterion.kind === 'lastN' ? criterion.n : null)}`}
+              title={`Select what the secret’s rule would delete: ${ruleText(criterion.n)}`}
             >
               Select by rule
             </button>
@@ -160,7 +160,6 @@ export function VerificationCopiesPanel({
                   <th scope="col">In history</th>
                   <th scope="col">Copies</th>
                   <th scope="col">Size</th>
-                  <th scope="col">Helpers keep it</th>
                   <th scope="col">Verified</th>
                   <th scope="col" className="versions-table__actions-th" aria-label="Actions" />
                 </tr>
@@ -169,7 +168,6 @@ export function VerificationCopiesPanel({
                 {usage.map(u => {
                   const lock = lockReason(u.version)
                   const recorded = bagVersionOf(bag, u.version)
-                  const keeps = helpersKeep(u.version, lock, helperKeep)
                   return (
                     <tr key={u.version} className="versions-table__row">
                       <td className="versions-table__check">
@@ -192,13 +190,6 @@ export function VerificationCopiesPanel({
                         {u.copies} of {helperChannels} helper{helperChannels === 1 ? '' : 's'}
                       </td>
                       <td>{formatBytes(u.bytes)}</td>
-                      <td>
-                        {keeps ? 'Yes' : (
-                          <span className="versions-table__failed" title="Helpers were told to drop this version, so verifying it would fail">
-                            No
-                          </span>
-                        )}
-                      </td>
                       <td>
                         {recorded
                           ? `${recorded.verifiedParticipantIds.length}/${recorded.participantIds.length}`
@@ -273,21 +264,10 @@ function ConfirmDeleteCopiesModal({
   )
 }
 
-/**
- * Whether helpers still hold `version`, so verifying it can succeed. The
- * latest and an open round are held; otherwise only the one version the
- * latest round's `keepVersion` named, and when that is not known, any.
- */
-function helpersKeep(version: number, lock: string | null, keep: number | null): boolean {
-  if (lock !== null || keep === null) return true
-  return keep === version
-}
-
-function ruleText(kind: 'retention' | 'lastN', n: number | null): string {
-  return kind === 'lastN' ? `keep the last ${n} versions` : 'follow what helpers keep'
+function ruleText(n: number): string {
+  return `keep the last ${n} versions`
 }
 
 function autoCleanupText(cleanup: ProofCleanup): string {
-  if (cleanup.mode === 'manual') return 'off'
-  return cleanup.criterion === 'lastN' ? ruleText('lastN', cleanup.n) : ruleText('retention', null)
+  return cleanup.mode === 'manual' ? 'off' : ruleText(cleanup.n)
 }

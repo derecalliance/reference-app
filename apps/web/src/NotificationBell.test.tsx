@@ -6,14 +6,27 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { NotificationBell } from './NotificationBell'
-import type { SecretNotification } from './types'
+import type { AlertSeverity, SecretActivity } from './types'
 import type { SecretEntry } from './secret/manager'
 
-function note(id: string, severity: SecretNotification['severity'], read = false, at = 1): SecretNotification {
-  return { id, at, severity, title: `Title ${id}`, read }
+function note(id: string, severity: AlertSeverity, read = false, at = 1): SecretActivity {
+  return {
+    id,
+    at,
+    updatedAt: at,
+    kind: 'unpairing',
+    status: 'done',
+    title: `Title ${id}`,
+    alert: { severity, read, at },
+  }
 }
 
-function entry(id: string, notifications: SecretNotification[]): SecretEntry {
+/** An activity that raised no alert: on the tab, never on the bell. */
+function quiet(id: string): SecretActivity {
+  return { id, at: 9, updatedAt: 9, kind: 'publishing', status: 'in_progress', title: `Title ${id}` }
+}
+
+function entry(id: string, activity: SecretActivity[]): SecretEntry {
   return {
     id,
     name: `Secret ${id}`,
@@ -23,7 +36,7 @@ function entry(id: string, notifications: SecretNotification[]): SecretEntry {
     bagVersion: null,
     replicaCount: 0,
     attention: 0,
-    notifications,
+    activity,
   }
 }
 
@@ -63,11 +76,15 @@ describe('NotificationBell', () => {
     expect(bell().getAttribute('aria-label')).toBe('Notifications')
   })
 
-  it('lists the newest first and opens the picked one', () => {
-    const onOpen = render([entry('a', [note('old', 'info', false, 1)]), entry('b', [note('new', 'critical', false, 2)])])
+  it('lists the newest alerts first, leaves quiet activity out, and opens the picked one', () => {
+    const onOpen = render([
+      entry('a', [quiet('quiet'), note('old', 'info', false, 1)]),
+      entry('b', [note('new', 'critical', false, 2)]),
+    ])
 
     act(() => bell().click())
     const items = Array.from(document.querySelectorAll('[role="menuitem"]'))
+    expect(items.some(i => i.textContent?.includes('Title quiet'))).toBe(false)
     expect(items[0].textContent).toContain('Title new')
     expect(items[0].textContent).toContain('Secret b')
 

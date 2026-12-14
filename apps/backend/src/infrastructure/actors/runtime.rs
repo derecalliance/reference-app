@@ -12,7 +12,7 @@ use derec_library::protocol::{DeRecEvent, DeRecFlow};
 use uuid::Uuid;
 
 use super::inboxes::{ActorInbox, ActorInboxes};
-use super::protocol::{build_protocol, ProtocolConfig};
+use super::protocol::{build_protocol, ProtocolConfig, ProtocolStoreBackend};
 use super::provisioned::{
     ActorDependencies, ActorError, AnnounceReport, AnnounceTransportsMsg, CreateContactMsg,
     EnsureReplicaError, EnsureReplicaInstanceMsg, GetFingerprintMsg, LinkChannelsMsg,
@@ -31,10 +31,10 @@ use crate::services::ports::{ActorCallError, ActorGateway, SpawnError};
 /// instance.
 #[derive(Debug, Clone, Default)]
 pub struct StoredInstances {
-    /// Replica instances: one per owner this actor mirrors. Created on demand
-    /// and recorded nowhere but in the rows they wrote, so without this a
-    /// restart brought back only the own instance and every replica channel
-    /// was dropped as "no instance owns this channel".
+    /// Replica instances: one per owner this actor mirrors, as the app
+    /// recorded them when it created each. Without this a restart brings back
+    /// only the own instance and every replica channel is dropped as "no
+    /// instance owns this channel".
     pub replica_secret_ids: Vec<u64>,
     /// Contacts minted and still inside their lifetime, whose first inbound
     /// message has not arrived. Their routes lived only in memory.
@@ -49,7 +49,7 @@ pub struct ActorRuntime {
     arbiter: actix_rt::ArbiterHandle,
     inboxes: Arc<ActorInboxes>,
     deps: ActorDependencies,
-    pool: sqlx::AnyPool,
+    stores: ProtocolStoreBackend,
     http_client: reqwest::Client,
     local_delivery: Arc<dyn LocalDelivery>,
 }
@@ -59,7 +59,7 @@ impl ActorRuntime {
         arbiter: actix_rt::ArbiterHandle,
         inboxes: Arc<ActorInboxes>,
         deps: ActorDependencies,
-        pool: sqlx::AnyPool,
+        stores: ProtocolStoreBackend,
         http_client: reqwest::Client,
         local_delivery: Arc<dyn LocalDelivery>,
     ) -> Self {
@@ -67,7 +67,7 @@ impl ActorRuntime {
             arbiter,
             inboxes,
             deps,
-            pool,
+            stores,
             http_client,
             local_delivery,
         }
@@ -93,7 +93,10 @@ impl ActorRuntime {
     /// replica instance that fails to build is warned about and skipped
     /// instead — the helper still serves every other channel, and a later
     /// replica pairing with that owner creates the instance afresh.
-    pub fn spawn_restored(
+    ///
+    /// On a Postgres node the actor's schema is created and migrated here, on
+    /// first spawn, before any instance is built.
+    pub async fn spawn_restored(
         &self,
         actor: &Actor,
         settings: &ActorSettings,
@@ -105,6 +108,14 @@ impl ActorRuntime {
             tracing::error!(actor_id = %actor_id, "actor has an unparseable secret_id; not spawning");
             return Err(SpawnError::SecretId);
         };
+        let stores = self.stores.for_actor(&actor_id).await.map_err(|e| {
+            tracing::error!(
+                actor_id = %actor_id,
+                error = %crate::utils::errors::chain(&e),
+                "could not prepare this actor's protocol stores; not spawning"
+            );
+            SpawnError::Stores(crate::utils::errors::chain(&e))
+        })?;
 
         let config = ProtocolConfig {
             secret_id,
@@ -121,7 +132,7 @@ impl ActorRuntime {
             // id, so it is assigned unconditionally rather than by role.
             replica_id: Some(settings.replica_id),
             http_client: self.http_client.clone(),
-            pool: self.pool.clone(),
+            stores,
             actor_id,
             local_delivery: Some(Arc::clone(&self.local_delivery)),
             replay_guard: Arc::new(ReplayGuard::persisted(
@@ -136,6 +147,14 @@ impl ActorRuntime {
             tracing::error!(actor_id = %actor_id, error = %e, "failed to build protocol; not spawning");
             SpawnError::Protocol(e)
         })?;
+        self.deps
+            .protocol_index
+            .record_instance(&actor_id, secret_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(actor_id = %actor_id, error = %e, "could not record the actor's own instance; not spawning");
+                SpawnError::Index(e.to_string())
+            })?;
 
         let mut replicas = Vec::with_capacity(stored.replica_secret_ids.len());
         for &replica_secret in &stored.replica_secret_ids {
@@ -229,8 +248,9 @@ impl ActorRuntime {
 
 #[async_trait]
 impl ActorGateway for ActorRuntime {
-    fn spawn(&self, actor: &Actor, settings: &ActorSettings) -> Result<(), SpawnError> {
+    async fn spawn(&self, actor: &Actor, settings: &ActorSettings) -> Result<(), SpawnError> {
         self.spawn_restored(actor, settings, &StoredInstances::default())
+            .await
     }
 
     fn shutdown(&self, actor_id: &Uuid) {
@@ -255,7 +275,16 @@ impl ActorGateway for ActorRuntime {
             .await
             .map_err(not_running)?
         {
-            Ok(created) => Ok(created),
+            // Recorded whether or not it was created just now, so a retry
+            // after a failed write records it.
+            Ok(created) => {
+                self.deps
+                    .protocol_index
+                    .record_instance(actor_id, owner_secret_id)
+                    .await
+                    .map_err(|e| ActorCallError::Index(e.to_string()))?;
+                Ok(created)
+            }
             Err(EnsureReplicaError::LimitReached { max }) => {
                 Err(ActorCallError::ReplicaLimitReached { max })
             }
@@ -366,6 +395,7 @@ fn classify(e: ActorError) -> ActorCallError {
         ActorError::Busy => ActorCallError::Busy,
         ActorError::Protocol(e) if is_unreachable(&e) => ActorCallError::PeerUnreachable,
         ActorError::Protocol(e) => ActorCallError::Protocol(e),
+        ActorError::Index(e) => ActorCallError::Index(e.to_string()),
     }
 }
 

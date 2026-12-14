@@ -11,11 +11,12 @@ describe('resolveSecretConfig', () => {
     expect(resolveSecretConfig({})).toEqual(SECRET_CONFIG_DEFAULTS)
   })
 
-  it('uses the app defaults: 30 s, no unpair acknowledgement, every incoming request answered', () => {
+  it('uses the app defaults: 30 s, no unpair acknowledgement, no key rotation, every incoming request answered', () => {
     expect(resolveSecretConfig({})).toEqual({
       protocolTimeoutSecs: 30,
       authenticationMethod: 'user',
       unpairAck: 'not_required',
+      keyRotation: 'off',
       autoAcceptUnpairRequests: true,
       autoAcceptStoreShareRequests: true,
       autoAcceptVerifyShareRequests: true,
@@ -40,6 +41,7 @@ describe('resolveSecretConfig', () => {
       protocolTimeoutSecs: 45,
       authenticationMethod: 'application',
       unpairAck: 'not_required',
+      keyRotation: 'preferred',
       autoAcceptUnpairRequests: false,
       autoAcceptStoreShareRequests: true,
       autoAcceptVerifyShareRequests: true,

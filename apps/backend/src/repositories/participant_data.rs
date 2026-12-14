@@ -3,9 +3,12 @@
 
 //! Everything stored under one actor's id, for erasing a participant.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use super::sdk::postgres::PostgresProtocolStores;
 use super::RepositoryError;
 
 /// Every table keyed by `actor_id`, in an order safe to delete in.
@@ -20,12 +23,13 @@ const ACTOR_SCOPED_TABLES: &[&str] = &[
     "secrets",
     "user_secrets",
     "shares",
-    "sharing_rounds",
     "state_items",
     "actor_channels",
     "disabled_helpers",
     "helper_faults",
     "seen_messages",
+    "protocol_instances",
+    "minted_contacts",
     "participant_contacts",
     "mailbox",
 ];
@@ -55,6 +59,31 @@ impl ParticipantDataRepository for SqlParticipantDataRepository {
             let sql = format!("DELETE FROM {table} WHERE actor_id = $1");
             sqlx::query(&sql).bind(&id).execute(&self.pool).await?;
         }
+        Ok(())
+    }
+}
+
+/// [`ParticipantDataRepository`] for a Postgres node: the app's own rows, then
+/// the actor's `derec-postgres-sqlx` schema, which holds its protocol state.
+pub struct PostgresParticipantDataRepository {
+    app: SqlParticipantDataRepository,
+    stores: Arc<PostgresProtocolStores>,
+}
+
+impl PostgresParticipantDataRepository {
+    pub fn new(pool: sqlx::AnyPool, stores: Arc<PostgresProtocolStores>) -> Self {
+        Self {
+            app: SqlParticipantDataRepository::new(pool),
+            stores,
+        }
+    }
+}
+
+#[async_trait]
+impl ParticipantDataRepository for PostgresParticipantDataRepository {
+    async fn erase(&self, actor_id: &Uuid) -> Result<(), RepositoryError> {
+        self.app.erase(actor_id).await?;
+        self.stores.erase(actor_id).await?;
         Ok(())
     }
 }

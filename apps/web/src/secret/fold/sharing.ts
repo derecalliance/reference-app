@@ -3,7 +3,6 @@
 
 import { bagVersionOf, updateBagVerified, updateBagVersion } from '../../owner/bag'
 import type { SecretShareRef, UnsettledRound, Item, Secret } from '../../types'
-import { withNotification } from '../notifications'
 import { UNANSWERED_MEMO, commitRoundVersion, settleUnansweredShares } from '../rounds'
 import type { EventHandlers, FoldContext } from './context'
 
@@ -80,14 +79,21 @@ export const sharingHandlers = {
     if (!channelId) return current
     const version = event.version ?? 1
     const status = event.status ?? 0
-    const memo = event.memo ?? ''
+    // A helper that never answered (`reason: "TimedOut"`, SDK 1.0) sent no
+    // status or memo of its own; the failure is recorded in the words the
+    // app uses for a round it closed itself, so every view reads it as "No
+    // answer" rather than as a refusal.
+    const memo = event.reason === 'TimedOut' ? UNANSWERED_MEMO : (event.memo ?? '')
 
     ctx.log({
       role: 'owner',
       flow: 'sharing',
       step: 'ShareRejected',
-      description: `Share rejected by participant on channel ${channelId} (status=${status}, memo=${memo})`,
-      payload: { channelId, version, status, memo },
+      description:
+        event.reason === 'TimedOut'
+          ? `No answer from the participant on channel ${channelId} before the v${version} round closed`
+          : `Share rejected by participant on channel ${channelId} (status=${status}, memo=${memo})`,
+      payload: { channelId, version, reason: event.reason, status, memo },
     })
 
     ctx.rounds.dropShare(channelId, version)
@@ -184,9 +190,10 @@ export const sharingHandlers = {
     if (staged) return outcome
 
     // A round this device did not stage, but which the helpers accepted.
-    // Pairing a replica publishes one, and so does the promotion inside
-    // `verifyFingerprint` — neither goes through `protect`, so there is no
-    // staged bag to consume. Ignoring it left the screen showing a version the
+    // Pairing a helper publishes one, and so do the promotion inside
+    // `verifyFingerprint` for a gated helper and, from SDK 1.0, completing an
+    // unpair — none goes through `protect`, so there is no staged bag to
+    // consume. Ignoring it left the screen showing a version the
     // helpers had already moved past.
     //
     // The items are unchanged — an auto-publish re-shares what is already in
@@ -343,16 +350,9 @@ export const sharingHandlers = {
         }))
       : null
     announceVerificationIfDone(itemBag, version, ctx)
-    // A dishonest or damaged helper outlives the toast: it stays on the bell.
-    return withNotification(
-      { ...current, itemBag },
-      {
-        severity: 'critical',
-        title: `${participant.name}'s share of v${version} failed verification`,
-        detail: 'Its proof does not match the share this secret sent. Consider unpairing it and publishing a new version.',
-        link: 'secrets',
-      },
-    )
+    // A dishonest or damaged helper outlives the toast: its activity raises a
+    // critical alert that stays on the bell — see `fold/activity.ts`.
+    return { ...current, itemBag }
   },
 } satisfies Partial<EventHandlers>
 

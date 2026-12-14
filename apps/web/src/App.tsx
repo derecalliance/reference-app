@@ -162,13 +162,13 @@ function AppContent() {
 
   /** Go straight to a secret picked in the header. */
   /**
-   * The bell: open the secret's Notifications tab and mark the picked one read.
-   * A secret another tab runs cannot be marked from here; its tab still opens
-   * once this tab takes it over.
+   * The bell: open the secret's Activity tab on the picked activity, and mark
+   * its alert read. A secret another tab runs cannot be marked from here; its
+   * tab still opens once this tab takes it over.
    */
-  function openNotifications(id: string, notificationId: string | null): void {
-    if (notificationId) manager.runtime(id)?.markNotificationsRead([notificationId])
-    navigate({ kind: 'secret', id, tab: 'notifications' })
+  function openActivity(id: string, activityId: string | null): void {
+    if (activityId) manager.runtime(id)?.markAlertsRead([activityId])
+    navigate({ kind: 'secret', id, tab: 'activity', ...(activityId ? { activityId } : {}) })
   }
 
   function switchToSecret(id: string): void {
@@ -271,7 +271,12 @@ function AppContent() {
     switch (screen?.kind) {
       case 'page':
         return runtime && localSecretId ? (
-          <OwnerPage key={localSecretId} runtime={runtime} requestedTab={route.kind === 'secret' ? route.tab : undefined} />
+          <OwnerPage
+            key={localSecretId}
+            runtime={runtime}
+            requestedTab={route.kind === 'secret' ? route.tab : undefined}
+            requestedActivityId={route.kind === 'secret' ? route.activityId : undefined}
+          />
         ) : null
       case 'missing':
         return (
@@ -320,7 +325,7 @@ function AppContent() {
         othersWaiting={othersWaiting}
         onShowAll={() => navigate({ kind: 'list' })}
         onSwitch={switchToSecret}
-        onOpenNotifications={openNotifications}
+        onOpenActivity={openActivity}
         onLeave={() => setLeaveDialogOpen(true)}
         onReset={() => setResetEntryCount(countLocalDataEntries())}
       />

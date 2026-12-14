@@ -6,7 +6,7 @@ import { useState } from 'react'
 import { errorText } from '../errorText'
 import { ModalFrame } from '../ModalFrame'
 import type { PairedParticipant, PublishedRound } from '../types'
-import type { PublishChoice, PublishContext } from '../secret/types'
+import type { PublishContext } from '../secret/types'
 import { ModalCloseButton } from './primitives'
 import { ProtectRoundProgress } from './ProtectRoundProgress'
 import { PublishOptionsPanel } from './PublishOptionsPanel'
@@ -25,8 +25,8 @@ interface RepublishModalProps {
   pendingChannelIds: ReadonlySet<string>
   publishContext: PublishContext
   onClose: () => void
-  /** Publish the current items again with `choice`. */
-  onRepublish: (choice: PublishChoice) => Promise<PublishedRound | null>
+  /** Publish the current items again. */
+  onRepublish: () => Promise<PublishedRound | null>
 }
 
 /**
@@ -42,10 +42,10 @@ export function RepublishModal({ participants, pendingChannelIds, publishContext
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!options.choice) return
+    if (!options.canPublish) return
     setStatus({ kind: 'sending' })
     try {
-      const round = await onRepublish(options.choice)
+      const round = await onRepublish()
       if (round === null) {
         setStatus({
           kind: 'error',
@@ -98,12 +98,6 @@ export function RepublishModal({ participants, pendingChannelIds, publishContext
           <PublishOptionsPanel
             helpers={options.helpers}
             policy={publishContext.policy}
-            committedVersions={publishContext.committedVersions}
-            openVersions={publishContext.openVersions}
-            preview={publishContext.preview}
-            draft={options.draft}
-            onChange={options.setDraft}
-            disabled={sending}
           />
 
           {status.kind === 'error' && <p className="field-error">{status.message}</p>}
@@ -115,7 +109,7 @@ export function RepublishModal({ participants, pendingChannelIds, publishContext
             <button
               type="submit"
               className="primary"
-              disabled={sending || options.choice === null || options.helpers.length === 0}
+              disabled={sending || !options.canPublish || options.helpers.length === 0}
             >
               {sending ? 'Publishing…' : 'Republish'}
             </button>

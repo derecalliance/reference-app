@@ -57,7 +57,7 @@ All of a secret's items travel together as one **item bag**.
 
 - Every publish (adding or removing an item, resolving a replica conflict, some pairings) creates a **new version** of the bag, split into one share per paired helper.
 - A version **commits** when the helpers that confirmed their share hold at least *threshold* subshares between them — one each, unless a helper is weighted (see [Protecting secrets](04-protecting-secrets.md#helper-weights)). Otherwise it is **rolled back** and the bag stays as it was.
-- From SDK 0.0.10 each publish tells helpers the one earlier version to keep (the owner's `keepVersion`). This app keeps the **newest committed version** unless you choose at each publish. Helpers hold that version and the one being distributed, and delete anything else, including the shares of rolled-back rounds.
+- Each publish tells helpers the one earlier version to keep (the protocol's `keepVersion`). The DeRec library chooses it by the protocol's rule, not the app or you: the newest earlier version whose round did not fall short of its threshold (a version whose outcome this device never saw counts as kept). Helpers hold that version and the one being distributed, and delete anything else, including the shares of rolled-back rounds.
 
 ## Threshold and recommended count
 

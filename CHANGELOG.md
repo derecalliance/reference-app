@@ -7,20 +7,138 @@ The app's version is the version of the DeRec SDK it is built against
 (`derec-library` / `derec-proto` on crates.io, `@derec-alliance/web` on npm):
 the SDK is compiled into both halves, so a different SDK means a different
 release rather than a different setting. Pre-releases of a version carry a
-suffix (`0.0.8-alpha.1`, `-beta.N`, `-rc.N`).
+suffix (`0.0.8-alpha.1`, `-beta.N`, `-rc.N`); built against a pre-release SDK,
+the app carries that SDK's version (`1.0.0-alpha.5`).
 
-## [0.0.11] — unreleased
+## [1.0.0-alpha.5] — unreleased
 
-First release. Built against DeRec SDK 0.0.11, a security release, on top
-of 0.0.10's single kept version, fingerprint commitment, and a mismatch that
-revokes the pairing.
+First release. Both halves are built against DeRec SDK **1.0.0-alpha.5**
+(`derec-library` / `derec-proto` / `derec-postgres-sqlx` `=1.0.0-alpha.5` on
+crates.io, `@derec-alliance/web@1.0.0-alpha.5` on npm, dist-tag `alpha`), all
+taken from the registries: no lib-derec checkout is needed, for the build, the
+tests or the Docker image. The SDK speaks DeRec protocol 1.0 and still
+interoperates with peers on 0.0.10, 0.0.11 and 0.1.0. This entry was being
+prepared as 0.0.11 and moved to the 1.0 SDK before it shipped; the SDK 1.0
+section below lists what that move changed.
 
 Building from source needs Rust 1.95 or newer (the Docker image builds on
-`rust:1.95-bookworm`): SDK 0.0.11 uses `if let` match guards, although its
+`rust:1.95-bookworm`): `derec-library` uses `if let` match guards, although its
 crates still declare 1.88.
+
+### Changed — DeRec SDK 1.0
+
+- **Protocol 1.0, compatible with 0.x.** Every message is written at protocol
+  version 1.0 and carries the authenticated copy of its version (0.1.0); each
+  peer advertises its version and key-rotation stance at pairing, and a 1.0
+  behaviour is used toward a peer only when it supports it. A peer whose stored
+  version rises is reported as `PeerVersionChanged`: a Console line and an
+  Activity entry (*X now speaks DeRec 1.0*). Messages ignored for a version
+  below the minimum, a version mismatch, or a channel key epoch this device
+  cannot obtain are explained in the Console.
+- **Key rotation.** A secret's Settings tab gains **Key rotation** — *Off*
+  (default), *Preferred* or *Required* — passed to the SDK's
+  `withKeyRotation`; like the timeout it applies when the secret next starts.
+  The node's provisioned helpers advertise that they follow rotation
+  (`KeyRotation::Preferred`), so an owner that turns it on rotates its
+  channels to them.
+- **Unpairing a helper and removing a replica publish on their own.** The SDK
+  now publishes the next version to the remaining helpers when an unpaired
+  helper held a share, and `UnpairReplica` drops the member and publishes the
+  roster without it in one call — including from a secret with no items. The
+  app no longer runs its own publish after either, so no version is spent
+  twice; the publish shows up like any the library starts on its own.
+- **Confirming a replica no longer publishes in the SDK.** The app now
+  releases the secret and group key itself once the source confirms (its
+  automatic first sync), with an empty publish when the secret holds no items
+  yet. A destination that confirms later fetches the copy itself.
+- **Restore drops the replica group.** SDK 1.0's `restore` never rebuilds the
+  recovered replica group and adopts no replica identity: the restored secret
+  publishes as a lone owner under this device's own replica id, a notice and
+  the Console say the group was not restored, and devices still in reach pair
+  again.
+  Restore passes `newestVersion` — the newest version any helper reported in
+  discovery — so the next publish is numbered above what the helpers hold, and
+  keeps no recovery channel (the app retires them itself).
+- **Adopting a mirrored secret keeps the device in the group.** A replica
+  destination no longer adopts by wiping and calling `restore`, which from SDK
+  1.0 would drop the replica group: the library has already installed the
+  copy in the destination's stores, and adopting moves it to the source's
+  secret id and erases what was the device's own. The source's later
+  publishes keep reaching it.
+- **Typed timeouts.** A helper that did not answer a share request
+  (`ShareRejected`), a recovery request (`RecoverSecretFailed`) or a replica
+  sync (`ReplicaSyncFailed`) is recognised by the SDK's typed `reason`, and the
+  Activity tab tells an acknowledged unpair from one that timed out by
+  `Unpaired.acknowledged`, whichever call reported it.
+- **Replay detection keys on `encrypted_payload`.** The SDK dropped
+  `message_id`; the browser and the node's helpers now recognise a copy by the
+  SHA-256 of the envelope's encrypted payload. Ids remembered by earlier builds
+  simply expire.
+- **Stores implement the SDK 1.0 contract.** Batch calls (`save_many`,
+  `remove_many`, `remove_versions_many`; `load_many` returns each share with its
+  channel), each one transaction on the node; and the fourth secret kind, the
+  channel `KeyRing`, which backend migration `0008` admits by rebuilding the
+  `secrets` table with a widened `kind` check (SQLite and Postgres). Browser
+  stores keep it as opaque bytes.
+- **Pending actions.** Tokens issued by SDK 0.0.x do not decode under 1.0;
+  this app keeps them only in memory, so none survive the upgrade.
+- **Node routing during a replica handover.** A member that joined a group keeps
+  taking the pairing channel it joined on until the source reaches it on the
+  group channel (SDK 0.1.0), and the node now keeps that channel routed to it;
+  a publish sent in between used to be refused.
+- **Vendored protos** are re-copied from `derec-proto` 1.0.0-alpha.5 (Discovery
+  entries name their channel, `UnpairRequest` names the channel to unpair,
+  `INCOMPATIBLE_PROTOCOL_VERSION` / `INCOMPATIBLE_KEY_ROTATION` statuses).
+- **Join through completes.** Joining a recovered secret's replica group
+  through a member this node runs now ends with the secret adopted on this
+  device. The Join group dialog no longer warns about the SDK 0.0.9 limitation,
+  and the end-to-end test for it runs again.
+- **Key rotation is tested end to end.** With rotation on, each publish moves
+  every helper channel one epoch forward on both the owner and the helper, to
+  the key the spec's derivation gives; with it off, no key moves.
 
 ### Changed
 
+- **Postgres nodes keep protocol state in `derec-postgres-sqlx`.** When
+  `DEREC_DATABASE_URL` names PostgreSQL, every hosted helper's channels,
+  shares, keys and in-flight rounds go through the SDK's Postgres plugin, in a
+  schema per helper (`derec_<actor id>`); the node runs the plugin's
+  migrations at startup, before any helper starts, and refuses to boot if they
+  fail. SQLite nodes are unchanged. The app's own store tables stay in a
+  Postgres database unused: protocol state written there by an earlier build
+  is not carried over.
+- **The library picks the version helpers keep.** From SDK 1.0.0-alpha.5
+  `keepVersion` is a protocol rule the library applies itself, from the round
+  outcomes it records in the state store (`threshold_met` on closed
+  `SharingRound` rows): the newest earlier version whose round did not fall
+  short of its threshold, a version whose outcome the device never saw
+  counting as kept. No share store answers it any more, on the node or in the
+  browser, and the app can no longer choose it:
+  - the backend's `sharing_rounds` table is dropped (migration `0009`);
+  - the Settings tab's *Earlier version helpers keep* choice (*The newest
+    committed version* / *Choose at each publish*) and the publish dialogs'
+    version picker are gone; the dialogs and the Settings tab say the library
+    makes the choice;
+  - *Old verification copies* offers **Manually** or **Keep the last N
+    versions**; *Follow what helpers keep* is gone, since the app cannot know
+    the version helpers were told to keep, and the Verification Copies tab no
+    longer has a *Helpers keep it* column;
+  - secrets saved by earlier builds still load: a saved choice of the kept
+    version (*newest committed*, *choose at each publish*, or the pre-0.0.10
+    *keep the last N*) is ignored, and a saved *Follow what helpers keep*
+    cleanup reads as **Manually**;
+  - a closed round's row no longer counts as a round still being published,
+    so the one-round-at-a-time gate opens once a round closes;
+  - a browser secret's replica id is never `0`, the protocol's absent value,
+    which the SDK now refuses: a stored `0` is replaced by a fresh id.
+- **The node keeps its own index of instances and contacts.** Each hosted
+  helper's protocol instances and the contacts it minted are recorded in the
+  app's own tables when created (`protocol_instances`, `minted_contacts`,
+  migration `0010`) instead of being read back from protocol store tables, and
+  the roster reads channels and keys through the SDK store traits. On
+  PostgreSQL an unpaired contact now keeps its remaining lifetime across a
+  restart. Not backfilled: replica instances and unpaired contacts from before
+  the upgrade are not restored at the next restart.
 - **DeRec's own terms.** What earlier builds called a **vault** is now a
   **secret** — DeRec's Secret, with its `secret_id` — and what they called a
   **secret** is now an **item** — DeRec's `UserSecret` — held in the secret's
@@ -101,32 +219,27 @@ crates still declare 1.88.
   while a weight reaches the threshold or the helpers cannot reach it, every
   publish is disabled and says what to fix.
   The publish dialogs (Add Item, Remove Item, Republish) show the
-  threshold and weights read-only and let the owner pick which earlier
-  version helpers keep. Each version records its own threshold. Round
+  threshold and weights read-only. Each version records its own threshold. Round
   progress, the publish gates and the rollback decision count subshares
   against the round's own threshold, and a weighted helper shows as ×N.
   Republish publishes the current items again with the current threshold
-  and weights. A version that commits while a dialog is open is the one kept
-  unless another was picked. Weights and the threshold survive restore,
+  and weights. Weights and the threshold survive restore,
   joining a replica group and mirrored updates.
 - **A Settings tab per secret.** Everything a secret runs and publishes
   with, saved together. Its protocol settings — timeout, unpair
-  acknowledgement, whether incoming unpair, share storage and verification
+  acknowledgement, key rotation, whether incoming unpair, share storage and verification
   requests are answered on their own or asked about, and the authentication
   method — belong to that secret and start from defaults the app defines (each
   marked in its list, with a way back to them), not from the node or the
   browser: a 30-second timeout, no unpair acknowledgement, and every incoming
-  request accepted automatically. The timeout and unpair acknowledgement apply when the secret next
+  request accepted automatically. The timeout, unpair acknowledgement and key rotation apply when the secret next
   starts, and the tab says when one is waiting for that. Its publishing
-  choices: the earlier version helpers keep (the newest committed one, or one
-  chosen at each publish, or none — a publish the SDK starts on its own keeps
-  the newest committed; a secret saved with "keep the last N" reads as the
-  default); automatic or manual cleanup of old verification copies; and
-  periodic verification.
+  choices: manual cleanup of old verification copies or keeping the last N,
+  and periodic verification.
 - **Verification Copies tab.** Lists the copies this device keeps per
   version, latest first: how many helpers' copies, their size, whether the
-  version is still in this device's history, whether helpers still keep it
-  and how many of its helpers verified. Delete one version from its row, or
+  version is still in this device's history and how many of its helpers
+  verified. Delete one version from its row, or
   check several and delete them together; Select by rule checks what the
   secret's rule would delete. Automatic mode does the same after each new
   version lands, including on a replica, where the SDK never deletes them. The
@@ -137,22 +250,31 @@ crates still declare 1.88.
   not recoverable from verified helpers alone, or unknown for versions
   published before the counts were recorded). Shares can be verified
   automatically every N minutes, hours or days while the secret is open.
-- **Notifications.** A bell in the header counts unread notifications across
-  secrets, and rings with a red badge while one is critical. Each secret has a
-  Notifications tab (filter, mark read, link to the tab concerned). Automatic
-  verification announces every run: started and passed as toasts, and a failed
-  run (a helper rejected, sent an invalid proof, was unreachable or silent past
-  the run's report window, or the run could not start) as an alert that stays
-  until dismissed, plus a critical notification that stays until read. The
-  Items card shows the last automatic check. An invalid proof in any
-  verification is recorded as critical too. A run is reported at its report
-  window (the protocol timeout, capped at the schedule interval) although its
-  challenges stay open for late answers, and the next run is no longer held
-  back by them.
+- **Activity and alerts.** Each secret has an Activity tab recording what
+  happened to it: pairings, publishes, verifications, unpairs, recoveries,
+  identity updates, replica syncs, and requests from owners it helps.
+  Anything that waits on counterparties is one row that follows each answer,
+  with every counterparty's outcome (answered, waiting, refused, no answer,
+  unreachable). Rows that need the owner raise an alert: an info alert when a
+  counterparty answers something the owner was waiting on (*Bob confirmed the
+  unpair*), a critical one for a timeout, refusal or failure (*Unpaired Bob,
+  who never acknowledged* — the SDK's `Unpaired` is told apart from an
+  acknowledged one by arriving from `tick()`). The header bell counts unread
+  alerts across secrets, rings with a red badge while one is critical, and
+  opens the Activity tab on the alert's row, highlighted. Automatic
+  verification announces every run: started and passed as toasts, and a
+  failed run (a helper rejected, sent an invalid proof, was unreachable or
+  silent past the run's report window, or the run could not start) as an
+  alert that stays until dismissed, plus a critical alert on its activity
+  that stays until read. The Items card shows the last automatic check. A
+  run is reported at its report window (the protocol timeout, capped at the
+  schedule interval) although its challenges stay open for late answers, and
+  the next run is no longer held back by them. Notifications saved by earlier
+  builds become activities with their read state kept, and `#/secret/<id>/notifications`
+  links open the Activity tab.
 - **Restore or join.** A recovered secret that still lives on a replica offers
   Join group next to Restore: join through a member this node runs, or pair
-  as replica destination with any member. Joining is blocked by a known SDK
-  0.0.9 limitation when the member confirms first (see the help page).
+  as replica destination with any member.
 - **Stores keep the SDK's per-version data.** The browser and backend share
   stores keep each share's subshare count and threshold, and the user-secret
   stores its threshold and author (the browser store had dropped the author
@@ -162,14 +284,12 @@ crates still declare 1.88.
   (the browser answers the SDK's `RequestFailed` token with the status and
   memo the SDK chose); a share or replica copy the SDK refuses,
   a pairing it refuses, and an error response from a peer each show in the
-  Console and as a notification. Provisioned helpers log the same events.
+  Console and on the Activity tab. Provisioned helpers log the same events.
 - **Share retention.** Each round tells helpers the one earlier version to
-  keep (`keepVersion`, SDK 0.0.10, which replaced `keepList`): the newest
-  committed version, or the owner's pick. Helpers hold at most that one and
-  the version sent, and drop the rest, so a rolled-back round never lingers
-  on them or in discovery. Provisioned helpers keep the newest version that
-  may have committed. When nothing on record vouches for a version, the one just below
-  the version sent is kept.
+  keep (`keepVersion`, SDK 0.0.10, which replaced `keepList`), chosen by the
+  library (SDK 1.0.0-alpha.5): the newest earlier version whose round did not
+  fall short. Helpers hold at most that one and the version sent, and drop the
+  rest, so a rolled-back round never lingers on them or in discovery.
 - **One round at a time.** Nothing that publishes starts while a round is
   open, the library's own included: Add Item, Remove, Republish, Retry,
   Pair, Share Contact, Unpair, and a replica's Sync now and Remove from group
@@ -189,11 +309,11 @@ crates still declare 1.88.
   `timestamp: { seconds, nanos }`, which the SDK now requires. A contact
   copied from an older build has none and is refused with a request for a
   fresh one.
-- **Replayed and reflected messages are dropped (SDK 0.0.11).** The browser
-  and the node's helpers keep the `message_id` of every message they send or
-  accept for the replay window and drop an incoming copy of one, and keep
-  them across restarts — the browser in local storage, the node in a new
-  `seen_messages` table (migration `0007`). A contact update older than
+- **Replayed and reflected messages are dropped.** The browser and the node's
+  helpers keep an id of every message they send or accept (the SHA-256 of its
+  encrypted payload) for the replay window and drop an incoming copy of one,
+  and keep them across restarts — the browser in local storage, the node in a
+  new `seen_messages` table (migration `0007`). A contact update older than
   one already applied on the channel is refused. A replica pairing still
   waiting for its fingerprint no longer stops a secret from publishing.
 - **Fingerprint commitment (SDK 0.0.10).** Contacts carry
@@ -217,22 +337,25 @@ crates still declare 1.88.
   different secrets rebuilt (*conflict*) — every candidate is shown with the
   helpers behind it and against it, and nothing is restored until the owner
   picks one and confirms; no helper is unpaired for it. Helpers on another node can be linked
-  for recovery. Restoring a secret that has replicas keeps its group: on the
-  device that held it the Replicas tab still lists the replica, and on a new
-  device the secret takes over the identity its group knows it by — the
-  source's — so it can publish and keeps mirroring. A secret restored without
-  that identity is told why it cannot publish and how to fix it, instead of
-  failing on an internal error.
+  for recovery. Restoring a secret that had replicas leaves its group behind
+  (see the SDK 1.0 section).
+- **Recognition message.** The owner can write a message to themselves,
+  stored as one more item under the conventional id `recognition_message`
+  (its UTF-8 bytes), so it is encrypted and split with the rest of the
+  secret. The Items tab offers to set it, says when a secret has none, and
+  **Set…** / **Change…** publishes a new version carrying it. A recovered
+  secret shows the message first, and **Recover from bag** stays disabled
+  until the owner confirms *I wrote this message*; a secret without one is
+  flagged but can still be restored. This catches the forgery the library
+  cannot flag: colluding helpers below the threshold whose honest peers stay
+  silent, so the forged secret arrives as a plain recovery.
 - **Unpairing**, with configurable acknowledgement policy. Unpairing a helper
   that holds a share publishes the current items as a new version to the
   helpers that remain, once the unpair completes — at once without
   acknowledgement, otherwise on the helper's answer or the timeout — unless
-  the secret holds no items or the remaining helpers fall below the
-  threshold, which the app reports. Removing a replica from its group
-  publishes the roster without it at once; a secret with no items yet only
-  announces the removal, which completes with the first publish. SDK 0.0.10
-  leaves both publishes to the application. An unpair without
-  acknowledgement clears its row at once.
+  the remaining helpers fall below the threshold. Removing a replica from its
+  group publishes the roster without it at once. The SDK runs both publishes.
+  An unpair without acknowledgement clears its row at once.
 - **Replica groups.** Pair another device — or a provisioned helper in replica
   mode — as a replica behind a fingerprint gate; mirroring with per-member
   acknowledgement, sync check and member removal (with the source's successor

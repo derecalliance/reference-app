@@ -5,7 +5,7 @@ import { useState } from 'react'
 
 import { errorText } from '../errorText'
 import type { PairedParticipant, PublishedRound, Item } from '../types'
-import type { PublishChoice, PublishContext } from '../secret/types'
+import type { PublishContext } from '../secret/types'
 import { ModalFrame } from '../ModalFrame'
 import { PublishOptionsPanel } from './PublishOptionsPanel'
 import { usePublishOptions } from './usePublishOptions'
@@ -24,11 +24,11 @@ interface RemoveItemModalProps {
   participants: PairedParticipant[]
   /** Channels the library holds `Pending`, which a round sends nothing — see `publishTargets`. */
   pendingChannelIds: ReadonlySet<string>
-  /** What this publish starts from: defaults, committed versions, retention preview. */
+  /** What this publish starts from: the secret's threshold and weights. */
   publishContext: PublishContext
   onClose: () => void
   /** Publishes the bag without `itemId`; the round it dispatched, or `null` if nothing was. */
-  onRemoveItem: (itemId: string, choice: PublishChoice) => Promise<PublishedRound | null>
+  onRemoveItem: (itemId: string) => Promise<PublishedRound | null>
 }
 
 /**
@@ -48,13 +48,12 @@ export function RemoveItemModal({
 }: RemoveItemModalProps) {
   const [status, setStatus] = useState<RemoveItemStatus>({ kind: 'idle' })
   const options = usePublishOptions(participants, pendingChannelIds, publishContext)
-  const retention = publishContext.policy.helperRetention
 
   async function handleRemove() {
-    if (!options.choice) return
+    if (!options.canPublish) return
     setStatus({ kind: 'sending' })
     try {
-      const round = await onRemoveItem(item.id, options.choice)
+      const round = await onRemoveItem(item.id)
       if (round === null) {
         setStatus({ kind: 'error', message: 'The round was not dispatched — the protocol sent no share requests. Check that enough participants are paired and online.' })
         return
@@ -103,21 +102,13 @@ export function RemoveItemModal({
           </p>
           <p className="modal-description">
             Earlier versions still contain it, and recovering one that helpers still keep brings it
-            back.{' '}
-            {retention.mode === 'latestCommitted'
-              ? 'Helpers keep the newest committed version beside this one, so it is gone from them once one newer version has committed.'
-              : 'Pick “None” below to have helpers drop every earlier version now.'}
+            back. Helpers keep at most one earlier version beside this one, chosen by the DeRec library,
+            so it is gone from them once a newer version has committed.
           </p>
 
           <PublishOptionsPanel
             helpers={options.helpers}
             policy={publishContext.policy}
-            committedVersions={publishContext.committedVersions}
-            openVersions={publishContext.openVersions}
-            preview={publishContext.preview}
-            draft={options.draft}
-            onChange={options.setDraft}
-            disabled={status.kind === 'sending'}
           />
 
           {status.kind === 'error' && <p className="field-error">{status.message}</p>}
@@ -130,7 +121,7 @@ export function RemoveItemModal({
               type="button"
               className="danger"
               onClick={() => void handleRemove()}
-              disabled={status.kind === 'sending' || options.choice === null}
+              disabled={status.kind === 'sending' || !options.canPublish}
             >
               {status.kind === 'sending' ? 'Sending…' : 'Remove Item'}
             </button>

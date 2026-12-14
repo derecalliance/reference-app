@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ProtocolInstance } from '../../owner/protocol'
-import { loadReplicaState, recordReplicaChannel, replicaChannelRowId } from '../../replicaFlows'
+import { loadReplicaState, recordReplicaChannel } from '../../replicaFlows'
 import { readReplicaId } from '../../replicaIdentity'
 import type { RecoveredSecret, Secret } from '../../types'
 import { secret } from '../testSecret'
@@ -77,7 +77,6 @@ function context(current: Secret) {
       record = next
     }),
     instance: () => null,
-    keepVersion: () => 0,
     withLock: fn => fn(),
     fold: c => c,
     adoptInstance: vi.fn(),
@@ -216,7 +215,7 @@ describe('restoreSecret with a replica group', () => {
     return (buildProtocolInstance.mock.calls[0][0] as { replicaId: bigint }).replicaId
   }
 
-  it('on a new device, runs and persists as the group’s source, so the next publish has a row of its own', async () => {
+  it('keeps this device\'s own replica id: restore adopts no identity from the roster (SDK 1.0)', async () => {
     buildProtocolInstance.mockReturnValue(fakeInstance())
     apiGetActors.mockResolvedValue([replicaHelper])
     // This device's own id, minted when the secret started — not in the group.
@@ -225,46 +224,33 @@ describe('restoreSecret with a replica group', () => {
 
     await expect(restoreSecret(withGroup, ctx)).resolves.toBe(true)
 
-    expect(builtReplicaId()).toBe(1001n)
-    // Every later instance of the secret is built with the same id.
-    expect(readReplicaId('v1')).toBe(1001n)
+    expect(builtReplicaId()).toBe(5555n)
+    expect(readReplicaId('v1')).toBe(5555n)
   })
 
-  it('on the device that holds the group, keeps its own id', async () => {
-    buildProtocolInstance.mockReturnValue(fakeInstance())
-    apiGetActors.mockResolvedValue([])
-    localStorage.setItem('derec:replica-id:v1', '1001')
-    const { ctx } = context(secret())
-
-    await restoreSecret(withGroup, ctx)
-
-    expect(builtReplicaId()).toBe(1001n)
-    expect(readReplicaId('v1')).toBe(1001n)
-  })
-
-  it('lists the restored replica, confirmed, without counting it as a helper', async () => {
-    buildProtocolInstance.mockReturnValue(fakeInstance())
+  it('lists no replica: the library writes no group, and the device publishes as a lone owner', async () => {
+    const instance = fakeInstance()
+    vi.mocked(instance.protocol.restore).mockResolvedValue([
+      { type: 'PeerNotRestored', channel_id: '700', replica_id: '1001', reason: 'ReplicaGroupDropped' },
+      { type: 'PeerNotRestored', channel_id: '700', replica_id: '2002', reason: 'ReplicaGroupDropped' },
+    ] as never)
+    buildProtocolInstance.mockReturnValue(instance)
     apiGetActors.mockResolvedValue([replicaHelper])
     const { ctx, committed } = context(secret())
 
     await restoreSecret(withGroup, ctx)
 
-    const replica = committed().participants.find(p => p.channelId === '700')
-    expect(replica).toMatchObject({ id: 'r1', name: 'Hosted replica', peerRole: 'replica_destination', connectionStatus: 'paired' })
-    expect(committed().itemBag?.currentVersion.participantIds).not.toContain('r1')
-
-    // The Replicas tab and the mirroring status read the channel record.
-    const state = loadReplicaState('v1')
-    expect(state.channels['700']).toMatchObject({ role: 'replica_source', peerReplicaId: '2002' })
-    expect(state.replicas[replicaChannelRowId('700')]).toMatchObject({ local: true, firstSyncStarted: true })
+    expect(committed().participants.some(p => p.channelId === '700')).toBe(false)
+    expect(committed().participants.map(p => p.channelId)).toEqual(['11', '22'])
+    // The roster is still recorded on the version, as what was recovered.
+    expect(committed().itemBag?.currentVersion.replicas?.channelId).toBe('700')
   })
 
-  it('keeps the replica row it already had on the same device, and drops channels the restore wiped', async () => {
+  it('drops the replica channels this device recorded, which the wipe took with it', async () => {
     buildProtocolInstance.mockReturnValue(fakeInstance())
     apiGetActors.mockResolvedValue([])
     localStorage.setItem('derec:replica-id:v1', '1001')
     recordReplicaChannel('v1', { channelId: '700', role: 'replica_source', peerReplicaId: '2002' })
-    recordReplicaChannel('v1', { channelId: '800', role: 'replica_source', peerReplicaId: '3003' })
     const existing = {
       id: 'replica-actor',
       name: 'My hosted replica',
@@ -278,22 +264,42 @@ describe('restoreSecret with a replica group', () => {
 
     await restoreSecret(withGroup, ctx)
 
-    expect(committed().participants.find(p => p.channelId === '700')).toEqual(existing)
-    expect(Object.keys(loadReplicaState('v1').channels)).toEqual(['700'])
-  })
-
-  it('lists no replica the restore wrote no channel for', async () => {
-    const instance = fakeInstance()
-    vi.mocked(instance.protocol.restore).mockResolvedValue([
-      { type: 'PeerNotRestored', channel_id: '700', replica_id: '2002', reason: 'NoTransports' },
-    ] as never)
-    buildProtocolInstance.mockReturnValue(instance)
-    apiGetActors.mockResolvedValue([])
-    const { ctx, committed } = context(secret())
-
-    await restoreSecret(withGroup, ctx)
-
     expect(committed().participants.some(p => p.channelId === '700')).toBe(false)
     expect(loadReplicaState('v1').channels).toEqual({})
+  })
+})
+
+describe('restoreSecret version arguments', () => {
+  it('passes the newest version discovery found, and keeps no recovery channel', async () => {
+    const instance = fakeInstance()
+    buildProtocolInstance.mockReturnValue(instance)
+    apiGetActors.mockResolvedValue([])
+    const discovered = (channelId: string, versions: number[]) => ({
+      id: `h${channelId}`,
+      name: `Helper ${channelId}`,
+      channelId,
+      transport: { protocol: 'https' as const, uri: `http://localhost:5000/derec/h${channelId}` },
+      secretShares: [],
+      connectionStatus: 'paired' as const,
+      discoveredVersions: versions.map(version => ({ secretId: '77', version, description: '' })),
+    })
+    const other = { ...discovered('44', []), discoveredVersions: [{ secretId: '99', version: 40, description: '' }] }
+    const { ctx } = context(secret({ participants: [discovered('33', [5, 6]), discovered('34', [6, 9]), other] }))
+
+    await restoreSecret(recovered, ctx)
+
+    // Version 6 is restored; a helper already holds 9, so the next publish is 10.
+    expect(instance.protocol.restore).toHaveBeenCalledWith(expect.anything(), 6, 9, [])
+  })
+
+  it('passes the restored version when nothing newer was discovered', async () => {
+    const instance = fakeInstance()
+    buildProtocolInstance.mockReturnValue(instance)
+    apiGetActors.mockResolvedValue([])
+    const { ctx } = context(secret())
+
+    await restoreSecret(recovered, ctx)
+
+    expect(instance.protocol.restore).toHaveBeenCalledWith(expect.anything(), 6, 6, [])
   })
 })

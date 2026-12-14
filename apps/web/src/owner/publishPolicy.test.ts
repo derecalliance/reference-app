@@ -19,31 +19,55 @@ describe('resolvePublishPolicy', () => {
     expect(policy).toEqual({
       defaultThreshold: 3,
       defaultWeights: {},
-      helperRetention: { mode: 'latestCommitted' },
       proofCleanup: { mode: 'manual' },
     })
   })
 
-  it('reads "keep the last N", saved before SDK 0.0.10, as "keep the newest committed version"', () => {
+  /**
+   * Earlier builds let the owner choose the version helpers keep. From SDK
+   * 1.0.0-alpha.5 the library chooses it, so whatever was saved is ignored.
+   */
+  it.each([
+    ['the newest committed version', { mode: 'latestCommitted' }],
+    ['choose at each publish', { mode: 'select' }],
+    ['keep the last N (before SDK 0.0.10)', { mode: 'lastN', n: 3 }],
+  ])('ignores a saved choice of the version helpers keep: %s', (_name, helperRetention) => {
     const saved = {
       defaultThreshold: 4,
-      defaultWeights: {},
-      helperRetention: { mode: 'lastN', n: 3 },
-      proofCleanup: { mode: 'manual' },
+      defaultWeights: { '901': 2 },
+      helperRetention,
+      proofCleanup: { mode: 'auto', criterion: 'lastN', n: 2 },
     }
 
     // A record written by an earlier build: its shape is no longer a valid type.
     const policy = resolvePublishPolicy(secret({ publishPolicy: saved as unknown as PublishPolicy }))
 
-    expect(policy.helperRetention).toEqual({ mode: 'latestCommitted' })
-    expect(policy.defaultThreshold).toBe(4)
+    expect(policy).toEqual({
+      defaultThreshold: 4,
+      defaultWeights: { '901': 2 },
+      proofCleanup: { mode: 'auto', criterion: 'lastN', n: 2 },
+    })
+  })
+
+  it('reads a saved "follow what helpers keep" cleanup as manual', () => {
+    const saved = {
+      defaultThreshold: 2,
+      defaultWeights: {},
+      helperRetention: { mode: 'latestCommitted' },
+      proofCleanup: { mode: 'auto', criterion: 'retention' },
+    }
+
+    const policy = resolvePublishPolicy(secret({ publishPolicy: saved as unknown as PublishPolicy }))
+
+    expect(policy.proofCleanup).toEqual({ mode: 'manual' })
   })
 
   it('keeps what the secret saved', () => {
     const saved: PublishPolicy = {
+      thresholdMode: 'percent',
+      thresholdPercent: 60,
       defaultThreshold: 4,
       defaultWeights: { '901': 2 },
-      helperRetention: { mode: 'select' },
       proofCleanup: { mode: 'auto', criterion: 'lastN', n: 2 },
     }
 
@@ -61,7 +85,6 @@ describe('publishPolicyProblems', () => {
   const ok: PublishPolicy = {
     defaultThreshold: 2,
     defaultWeights: {},
-    helperRetention: { mode: 'latestCommitted' },
     proofCleanup: { mode: 'manual' },
   }
 

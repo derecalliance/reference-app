@@ -18,6 +18,7 @@
 import {
   FlowKind,
   type DeRecEvent,
+  type KeyRotation,
   type PairingParams,
 } from '@derec-alliance/web'
 import { complementRole, senderKindFor, type ReplicaPairingRole } from './pairingRoles'
@@ -30,7 +31,6 @@ import {
 import { dtoToContactMessage, protocolName } from './contactDto'
 import { resolveRosterEntries } from './peerIdentity'
 import { bytesToHex, toBytes } from './bytes'
-import type { KeepVersionSource } from './stores'
 import type { BagVersion, PairedParticipant, ItemBag, Item } from './types'
 
 /** One row of the actor roster, as the backend reports it. */
@@ -1208,10 +1208,9 @@ export interface ReplicaAdoptionProtocolConfig {
   ownTransportUri: string
   communicationInfo: Record<string, string>
   threshold: number
-  /** Which earlier version helpers keep — see `secret/keepVersion.ts`. */
-  keepVersion: KeepVersionSource
   timeoutSecs: number
   unpairAck: 'required' | 'not_required'
+  keyRotation: KeyRotation
 }
 
 export interface ReplicaAdoptionInstanceParams extends ReplicaAdoptionProtocolConfig {
@@ -1238,11 +1237,16 @@ export interface ReplicaAdoptionInstanceParams extends ReplicaAdoptionProtocolCo
   autoReplyTo: boolean
 }
 
-/** The slice of a built protocol instance adoption drives. */
-export interface AdoptableInstance {
-  protocol: {
-    restore(payload: ReplicaSecretPayload, version: number): Promise<DeRecEvent[]>
-  }
+/**
+ * The protocol instance adoption builds. Opaque here: adoption only builds it
+ * and hands it back for the runtime to install.
+ */
+export type AdoptableInstance = object
+
+/** What the library already hydrated that adoption keeps — see `rebindPartition`. */
+export interface AdoptedRoster {
+  /** The helper channels the mirrored roster names. Every other helper channel is this device's own, and goes. */
+  helperChannelIds: readonly string[]
 }
 
 /**
@@ -1250,47 +1254,39 @@ export interface AdoptableInstance {
  * therefore testable — without a WASM instance.
  */
 export interface ReplicaAdoptionDeps {
-  /** Erase every store in the namespace. */
-  clearNamespace(namespace: string): void
+  /**
+   * Move what the library hydrated from this device's own partition to the
+   * adopted secret's, and erase the rest of this device's secret: its own
+   * helper channels (with their keys and shares) and its in-flight protocol
+   * state. See `rebindPartition` in `stores.ts`.
+   */
+  rebindPartition(namespace: string, fromSecretId: string, toSecretId: string, roster: AdoptedRoster): void
   /**
    * Erase this owner's replica bookkeeping — see [`clearReplicaState`].
    *
-   * Part of the wipe, not a follow-up: it is keyed by owner rather than by
-   * namespace, so `clearNamespace` cannot reach it, and everything it records
-   * is keyed by channel ids `restore` is about to drop.
+   * Keyed by owner rather than by namespace, and re-recorded for the group by
+   * the caller once the adoption has committed.
    */
   clearReplicaBookkeeping(): void
   /**
-   * This device's stable replica id. Read *after* the wipe: the identity lives
-   * outside every `derec:<ns>:` partition, and reading it here is what proves
-   * the device stays the same peer across adoption.
+   * This device's stable replica id. The identity lives outside every
+   * `derec:<ns>:` partition, so the device stays the same group member across
+   * adoption.
    */
   getReplicaId(): bigint
-  /** Build a protocol instance over the freshly-cleared namespace. */
+  /** Build a protocol instance over the re-bound partition. */
   buildInstance(params: ReplicaAdoptionInstanceParams): AdoptableInstance
-  /** Feed one event from the restore's own teardown to the app's handler. */
-  onEvent(event: DeRecEvent): void
-  /**
-   * Persist the source's committed shares as this device's tracking shares.
-   *
-   * The sync that delivered the mirror wrote these into the store already —
-   * and then step 1 erased the namespace they lived in, because the wipe is
-   * what makes `restore`'s preconditions reachable. `restore` writes none of
-   * its own by design: it cannot attribute a *recovered* share to a canonical
-   * Helper channel. Here it can, because the payload names the channel for
-   * each one, so the state is put back rather than lost.
-   *
-   * Without this the destination holds a secret it can read and recover from
-   * but cannot verify — every Helper answers, and every answer is rejected
-   * with "no committed share stored for this channel/version".
-   */
-  saveTrackingShares(shares: ReplicaSecretShares, secretId: string, version: number): Promise<void>
 }
 
 export interface ReplicaAdoptionOptions {
   adoption: PendingReplicaAdoption
-  /** The destination's own namespace — the one being erased. */
+  /** The destination's own namespace. */
   namespace: string
+  /**
+   * The protocol secret id this device's instance runs under now — the
+   * partition the library hydrated the mirrored copy into.
+   */
+  ownSecretId: string
   config: ReplicaAdoptionProtocolConfig
   deps: ReplicaAdoptionDeps
 }
@@ -1301,58 +1297,35 @@ export interface ReplicaAdoptionOutcome {
   /** The adopted (source's) secret id. */
   secretId: string
   version: number
-  /** This device's replica id, unchanged by the wipe. */
+  /** This device's replica id, unchanged by the adoption. */
   replicaId: bigint
-  /** Events `restore` returned, already drained through `deps.onEvent`. */
-  events: DeRecEvent[]
-  /**
-   * Why the tracking shares could not be written, when they could not.
-   *
-   * Non-null means the secret is adopted and usable but **not verifiable**: the
-   * helpers will answer a verification round and this device will reject every
-   * answer. Reported rather than thrown, because failing the adoption here
-   * would erase a secret and then refuse the replacement.
-   */
-  trackingSharesError: unknown
 }
 
 /**
  * Erase this device's secret and adopt the source's.
  *
- * The order is the whole point and must not be rearranged:
+ * By the time an offer reaches here the library has already installed the
+ * mirrored copy — roster, helper keys, tracking shares, the group's channel
+ * and key, this device's member row — into this device's own stores, under
+ * the secret id its instance runs as (SDK 1.0: "a destination is not required
+ * to have been configured with the owner's id"). Adopting is therefore not a
+ * `restore`, which from SDK 1.0 never writes a replica group and would cut
+ * this device out of the group it just joined. It is:
  *
- *  1. `clearNamespace` — first, unconditionally. `restore` refuses before
- *     touching a store when a user-secret snapshot already exists for the
- *     `secret_id` (`ALREADY_RESTORED`) or when a channel already sits at a
- *     canonical helper/replica id (`CONFLICT`). Wiping is what makes both
- *     unreachable. It is not a way around the library's contract: the product
- *     rule is one secret per device, and the library's preconditions say the
- *     same thing from the other side. `clearReplicaBookkeeping` belongs to the
- *     same step: the FE's replica records are keyed by owner rather than by
- *     namespace, and everything in them is keyed by channel ids `restore` is
- *     about to drop.
- *  2. Build the instance — over the now-empty namespace, at the *source's*
- *     `secretId` and this device's own `replicaId`.
- *  3. `restore` — exactly once. A rejection is reported, never retried.
- *  4. Drain the returned events (one `Unpaired` per wiped channel) through the
- *     app's handler, so the teardown is visible rather than silently dropped.
- *
- * Mirrors the proven path in `OwnerPage.handleRestoreFromBag`, which
- * already builds a fresh instance at another secret's id in a cleared namespace
- * and drains what `restore` returns.
+ *  1. Validate the payload — before anything is touched, so a copy this
+ *     device could never adopt costs it nothing.
+ *  2. Re-bind: move the hydrated rows to the adopted secret's partition and
+ *     erase what was this device's own (`deps.rebindPartition`), with the FE's
+ *     replica bookkeeping, which is keyed by owner.
+ *  3. Build the instance at the *source's* `secretId` and this device's own
+ *     `replicaId`, over those rows. The runtime installs it.
  */
 export async function adoptReplicaSecret(
   opts: ReplicaAdoptionOptions,
 ): Promise<ReplicaAdoptionOutcome> {
-  const { adoption, namespace, config, deps } = opts
+  const { adoption, namespace, ownSecretId, config, deps } = opts
 
-  // 0. Coerce the payload's binary fields *before* anything is destroyed.
-  //
-  //    The SDK's declared `Uint8Array`s are not always one, and handing a plain
-  //    array back across the WASM boundary fails with "parameter 1 is not of
-  //    type 'ArrayBuffer'". That used to surface from `restore` in step 3 —
-  //    after the wipe — so a payload this device could never have adopted still
-  //    cost it its secret. Whatever cannot be read is rejected here, while the
+  // 1. A payload whose binary fields cannot be read is refused while the
   //    device is still intact.
   let payload: ReplicaSecretPayload
   try {
@@ -1361,12 +1334,17 @@ export async function adoptReplicaSecret(
     throw new ReplicaAdoptionError(describeUnreadableSecret(err))
   }
 
-  // 1. Wipe. Nothing below may run before these two lines. The FE's own replica
-  //    bookkeeping lives outside the namespace, so it takes a second call.
-  deps.clearNamespace(namespace)
+  // 2. Re-bind. Nothing that can fail on the payload runs after this.
+  try {
+    deps.rebindPartition(namespace, ownSecretId, adoption.secretId, {
+      helperChannelIds: payload.helpers.map(h => String(h.channel_id)),
+    })
+  } catch (err) {
+    throw new ReplicaAdoptionError(describeRestoreFailure(err))
+  }
   deps.clearReplicaBookkeeping()
 
-  // 2. Identity read after the wipe, and the instance built on top of it.
+  // 3. The instance, over the re-bound rows.
   const replicaId = deps.getReplicaId()
   const instance = deps.buildInstance({
     ...config,
@@ -1378,39 +1356,11 @@ export async function adoptReplicaSecret(
     autoReplyTo: true,
   })
 
-  // 3. One attempt. `ALREADY_RESTORED` / `CONFLICT` here mean step 1 did not
-  //    take, and retrying would restore over partially-adopted state.
-  /** Set when the tracking shares could not be written; see the outcome. */
-  let tracking: unknown = null
-
-  let events: DeRecEvent[]
-  try {
-    events = Array.from(await instance.protocol.restore(payload, adoption.version))
-  } catch (err) {
-    throw new ReplicaAdoptionError(describeRestoreFailure(err))
-  }
-
-  // 4. Put the tracking shares back, after `restore` has created the channels
-  //    they key against. Non-fatal: the secret is adopted either way, and a
-  //    device that cannot verify is worth strictly more than one that reports
-  //    the adoption as failed and blocks itself.
-  try {
-    await deps.saveTrackingShares(adoption.shares, adoption.secretId, adoption.version)
-  } catch (err) {
-    tracking = err
-  }
-
-  // 5. Drain. `onEvent` owns its own failures — a handler that throws must not
-  //    turn a completed adoption into a reported failure.
-  for (const event of events) deps.onEvent(event)
-
   return {
     instance,
     secretId: adoption.secretId,
     version: adoption.version,
     replicaId,
-    events,
-    trackingSharesError: tracking,
   }
 }
 
@@ -1673,36 +1623,23 @@ export function isReplicaBehind(view: ReplicaView | null, secretVersion: number 
  * confirming a fingerprint on the receiving device does not dispatch a round
  * from it.
  *
- * ## Why the peer's confirmation gates the *automatic* round
+ * ## Why this device's confirmation is enough
  *
- * `status` reaches `paired` on this device's own verify alone — the peer's
- * confirmation is a separate event this device may never observe. Dispatching
- * on that alone sends a round to a destination whose channel is very likely
- * still `Pending`, and such a destination drops it in silence. The cost is not
- * just a wasted round:
+ * From SDK 0.1.0 confirming a replica destination publishes nothing: the
+ * library records the confirmation and leaves releasing the vault and the
+ * group key to the application, whose `start(ProtectSecret)` is that decision.
+ * This round is it — the person agreed to mirror when they confirmed here.
  *
- *  - a round that is dropped is never acked, so it holds the owner's single
- *    in-flight-flow slot until the protocol timeout expires, which reports
- *    "Sync now" as `busy` and ends in a spurious "operation timed out" — the
- *    manual retry this design leans on is disabled for exactly as long as it
- *    is needed;
- *  - it is redundant anyway. The library publishes the mirror itself when
- *    `verify_fingerprint` moves the channel `Pending`→`Paired` on the source,
- *    so the newly-confirmed peer is already served without a follow-up round.
- *
- * So the automatic path waits for positive evidence that the peer will accept.
- * No peer reports that today — see [`PeerConfirmation`] — so this list is
- * currently always empty and every mirror is dispatched by the user pressing
- * "Sync now", or by the library's own publish when this device's verify
- * promotes the channel. `canRequestReplicaSync` deliberately does not consult
- * this, which is what keeps the manual path available regardless.
+ * It does not wait for the peer's own confirmation, which this device usually
+ * cannot observe (see [`PeerConfirmation`]). A destination that has not
+ * confirmed yet ignores the copy, and fetches it itself with
+ * `ReplicaDiscovery` once it does — the library keeps it reachable on its
+ * pairing channel until then. The round may wait on that destination's leg
+ * until the sharing-round timeout; the manual "Sync now" stays available
+ * (`canRequestReplicaSync` does not consult this).
  */
 export function replicasAwaitingFirstSync(views: readonly ReplicaView[]): ReplicaSyncTarget[] {
-  return replicaSyncTargets(
-    views.filter(
-      view => !view.firstSyncStarted && view.peerConfirmation === 'protocol-verified',
-    ),
-  )
+  return replicaSyncTargets(views.filter(view => !view.firstSyncStarted))
 }
 
 /** Why a round is being dispatched. Log context only — it selects nothing. */

@@ -7,9 +7,9 @@ import { test, expect } from './fixtures'
 import { actorIdFor, openTab, protectSecret, setOffline, setUpOwner } from './app'
 
 /**
- * The owner's standing controls (SDK 0.0.9 share retention): the Settings tab
- * chooses which version helpers keep and when this device deletes old
- * verification copies, and how often shares are verified on their own.
+ * The owner's standing controls: the Settings tab chooses when this device
+ * deletes old verification copies, and how often shares are verified on their
+ * own. Which earlier version helpers keep is the library's choice.
  */
 
 /** Open the Settings tab, let `edit` change it, and save. */
@@ -33,7 +33,7 @@ async function versionsWithCopies(page: Page): Promise<string[]> {
   return page.locator('.tab-panel tbody .version-tag').allTextContents()
 }
 
-test('"choose at each publish" asks which version to keep, and automatic cleanup keeps only the newest copies', async ({ page, pageErrors }) => {
+test('a publish offers no choice of the version helpers keep, and automatic cleanup keeps only the newest copies', async ({ page, pageErrors }) => {
   test.setTimeout(300_000)
 
   await setUpOwner(page, { name: 'Alice', participants: 2, prePaired: 2, minParticipants: 2 })
@@ -42,20 +42,15 @@ test('"choose at each publish" asks which version to keep, and automatic cleanup
   await expect.poll(() => versionsWithCopies(page), { timeout: 60_000 }).toHaveLength(2)
 
   await editSecretSettings(page, async form => {
-    await choose(form, 'vs-retention-select')
+    await expect(form).toContainText('The DeRec library chooses which earlier version helpers keep')
     await choose(form, 'vs-cleanup-auto')
-    await choose(form, 'vs-cleanup-lastN')
     await form.locator('#vs-cleanup-n').fill('1')
   })
 
-  // The publish dialog now offers the committed versions, and none, instead of
-  // a legend; keep none of them.
   await page.getByRole('button', { name: 'Add Item', exact: true }).click()
   const form = page.locator('.modal-overlay[aria-label="Add item"] .modal')
-  await expect(form).toContainText('Helpers keep this new version and at most one earlier version')
-  await expect(form.locator('input[name="po-keep"]')).toHaveCount(3)
-  await expect(form.locator('#po-keep-2')).toBeChecked()
-  await form.locator('#po-keep-none').check()
+  await expect(form).toContainText('The DeRec library chooses which earlier version helpers keep')
+  await expect(form.locator('input[name="po-keep"]')).toHaveCount(0)
   await form.locator('#ps-name').fill('Third')
   await form.getByLabel('Item data').fill('three')
   await form.getByRole('button', { name: 'Add Item', exact: true }).click()
@@ -117,10 +112,10 @@ test('periodic verification checks the shares on its own schedule', async ({ pag
   await expect(page.locator('.auto-verification-line--passed')).toContainText('Last automatic check of v1: passed', {
     timeout: 60_000,
   })
-  await openTab(page, 'Notifications')
+  await openTab(page, 'Activity')
   await expect(page.locator('.tab-panel')).toContainText('Automatic verification of v1 passed')
-  await expect(page.locator('.tab-panel')).toContainText('Automatic verification of v1 started')
-  await expect(page.getByRole('button', { name: /^Notifications — 2 unread$/ })).toBeVisible()
+  // Answers raise info alerts, never a critical one.
+  await expect(page.getByRole('button', { name: /^Notifications( — \d+ unread)?$/ })).toBeVisible()
 
   expect(pageErrors).toEqual([])
 })
@@ -159,10 +154,10 @@ test('a failed automatic verification rings the bell until it is read', async ({
       new RegExp(`${silent} (did not answer|could not be reached)`),
     )
 
-    // Read from the bell: the secret's tab opens and the alarm stops.
+    // Read from the bell: the secret's Activity tab opens on that row and the alarm stops.
     await bell.click()
     await page.getByRole('menuitem', { name: /Automatic verification of v1 failed/ }).first().click()
-    await expect(page.locator('.tab-panel')).toContainText('Critical')
+    await expect(page.locator('.activity-row--focused')).toContainText('Automatic verification of v1 failed')
     await expect(page.getByRole('button', { name: /^Notifications( — \d+ unread)?$/ })).toBeVisible()
   } finally {
     await setOffline(page, silentId, false)

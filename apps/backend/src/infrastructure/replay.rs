@@ -3,16 +3,17 @@
 
 //! Recognising a message delivered twice, or delivered back to its sender.
 //!
-//! From SDK 0.0.11 this is the application's job. `process` handles every
-//! copy of a message within the inbound window, and both ends of a channel
-//! encrypt under one key, so a message reflected to the actor that sent it
-//! decrypts there as the peer's. Nothing a copy carries in the clear tells it
-//! apart — sequence, trace id and protocol version are unauthenticated, and an
-//! envelope can be re-encoded — so copies are recognised by
-//! [`derec_library::derec_message::message_id`], a hash of the encrypted
-//! message alone.
+//! This is the application's job. `process` handles every copy of a message
+//! within the inbound window, and both ends of a channel encrypt under one
+//! key, so a message reflected to the actor that sent it decrypts there as the
+//! peer's. Nothing a copy carries in the clear tells it apart — sequence and
+//! trace id are unauthenticated, and an envelope can be re-encoded — so copies
+//! are recognised by the envelope's encrypted payload
+//! ([`derec_library::derec_message::encrypted_payload`]), which cannot change
+//! without failing decryption and differs for every message. The log keys on
+//! its SHA-256 rather than the bytes themselves.
 //!
-//! The library's contract: keep the id of every envelope sent and of every one
+//! The rule kept here: keep the id of every envelope sent and of every one
 //! `process` accepted until `max(sent or received at, its timestamp) + the
 //! inbound window`, and drop an inbound envelope whose id is kept.
 //!
@@ -28,16 +29,31 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use derec_library::derec_message::message_id;
+use derec_library::derec_message::encrypted_payload;
+use prost::Message as _;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::models::SeenEnvelope;
 use crate::repositories::seen_messages::SeenMessageRepository;
 use crate::utils::time::now_unix_secs;
 
-/// Now, in the unsigned seconds `message_id` reports.
+/// Now, in unsigned Unix seconds.
 fn now_secs() -> u64 {
     u64::try_from(now_unix_secs()).unwrap_or(0)
+}
+
+/// What a copy of an envelope is recognised by: the SHA-256 of its encrypted
+/// payload, and the Unix second it was stamped at. `None` for bytes that are
+/// not an envelope, or one with nothing encrypted in it — `process` refuses
+/// those on its own and says why.
+fn identify(bytes: &[u8]) -> Option<([u8; 32], u64)> {
+    let payload = encrypted_payload(bytes).ok().filter(|p| !p.is_empty())?;
+    let sent_at = derec_proto::DeRecMessage::decode(bytes)
+        .ok()?
+        .timestamp
+        .map_or(0, |t| u64::try_from(t.seconds).unwrap_or(0));
+    Some((Sha256::digest(&payload).into(), sent_at))
 }
 
 /// Where an actor's log is written through to.
@@ -116,31 +132,31 @@ impl ReplayGuard {
     /// accepted. Bytes that are not an envelope are never a copy: `process`
     /// refuses them on its own and says why.
     pub fn is_copy(&self, bytes: &[u8]) -> bool {
-        let Ok(id) = message_id(bytes) else {
+        let Some((id, _)) = identify(bytes) else {
             return false;
         };
         let now = (self.clock)();
         self.seen
             .lock()
-            .map(|seen| seen.get(&id.id).is_some_and(|&expires| expires >= now))
+            .map(|seen| seen.get(&id).is_some_and(|&expires| expires >= now))
             .unwrap_or(false)
     }
 
     /// Remember `bytes`: sent by this actor, or accepted by `process`.
     pub fn remember(&self, bytes: &[u8]) {
-        let Ok(id) = message_id(bytes) else {
+        let Some((id, sent_at)) = identify(bytes) else {
             return;
         };
         let now = (self.clock)();
-        let expires = now.max(id.timestamp) + self.window_secs.load(Ordering::Relaxed);
+        let expires = now.max(sent_at) + self.window_secs.load(Ordering::Relaxed);
         if let Ok(mut seen) = self.seen.lock() {
             // Expired ids go on every write, so the log never outgrows one window.
             seen.retain(|_, &mut until| until >= now);
-            seen.insert(id.id, expires);
+            seen.insert(id, expires);
         }
         self.persist(
             SeenEnvelope {
-                id: id.id,
+                id,
                 expires_at: expires,
             },
             now,
@@ -175,7 +191,6 @@ mod tests {
     use super::*;
 
     use derec_proto::DeRecMessage;
-    use prost::Message;
 
     fn envelope(body: &[u8], timestamp: i64) -> Vec<u8> {
         let mut message = DeRecMessage {
@@ -237,11 +252,11 @@ mod tests {
 
         let now = now_secs();
         let sent = envelope(b"sealed", now as i64);
-        let Ok(id) = message_id(&sent) else {
-            panic!("an envelope with a timestamp has an id");
+        let Some((id, _)) = identify(&sent) else {
+            panic!("an envelope with a payload has an id");
         };
         let restored = [SeenEnvelope {
-            id: id.id,
+            id,
             expires_at: now + 30,
         }];
 
@@ -249,6 +264,16 @@ mod tests {
 
         assert!(guard.is_copy(&sent));
         assert!(!guard.is_copy(&envelope(b"other", now as i64)));
+    }
+
+    #[test]
+    fn an_envelope_with_nothing_encrypted_is_never_a_copy() {
+        // Every empty-payload envelope would share one id, so none is kept.
+        let guard = ReplayGuard::new(30);
+        let now = now_secs() as i64;
+        guard.remember(&envelope(b"", now));
+
+        assert!(!guard.is_copy(&envelope(b"", now)));
     }
 
     #[test]

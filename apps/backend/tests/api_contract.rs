@@ -639,10 +639,11 @@ async fn the_roster_prefers_a_paired_channel_over_a_newer_pending_one() {
     let record = |channel_id: u64, status: ChannelStatus, created_at: u64| {
         ChannelRecord::Helper(HelperChannel {
             channel_id: ChannelId(channel_id),
-            transports: vec![derec_proto::TransportProtocol {
+            transports: derec_proto::TransportProtocol {
                 uri: "http://localhost:5000/derec/x".to_owned(),
                 protocol: derec_proto::Protocol::Https as i32,
-            }],
+            }
+            .into(),
             communication_info: Default::default(),
             peer_role: derec_proto::SenderKind::Owner,
             status,
@@ -662,6 +663,13 @@ async fn the_roster_prefers_a_paired_channel_over_a_newer_pending_one() {
         .save(1, record(200, ChannelStatus::Pending, 20))
         .await
         .expect("save");
+    // Written under secret 1, so the app records that instance as it would
+    // had it created it.
+    state
+        .protocol_index
+        .record_instance(&helper_id, 1)
+        .await
+        .expect("records");
     // The index in the order that used to pick the pending one.
     state
         .helper_channels

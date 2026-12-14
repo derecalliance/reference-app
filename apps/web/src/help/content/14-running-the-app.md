@@ -47,7 +47,7 @@ To use a config file, copy `examples/config.example.toml` to `apps/backend/confi
 
 ## docker run
 
-No checkout needed: the image is published for `linux/amd64` and `linux/arm64`. `<version>` is the app's version: the SDK version it is built against, optionally with a pre-release suffix (`0.0.8-alpha.1`, then `0.0.8`). Pre-releases never move `latest`. Every setting the image takes, with its default, is in [docs/DOCKER.md](https://github.com/derecalliance/reference-app/blob/main/docs/DOCKER.md).
+No checkout needed: the image is published for `linux/amd64` and `linux/arm64`. `<version>` is the app's version: the SDK version it is built against, optionally with a pre-release suffix (`0.0.11-alpha.1`, then `0.0.11`); built against a pre-release SDK it is that SDK's version, as `1.0.0-alpha.4` is. Pre-releases never move `latest`. Every setting the image takes, with its default, is in [docs/DOCKER.md](https://github.com/derecalliance/reference-app/blob/main/docs/DOCKER.md).
 
 ```
 docker run -d --name derec -p 5000:5000 -p 50051:50051 \

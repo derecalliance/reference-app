@@ -136,7 +136,13 @@ them; every owner pairs with the same fixtures.
 - A helper can be paired in the ordinary helper role or, via
   `replica_for_owner_secret`, in **replica mode**. Replica is a pairing mode
   any helper can serve, not a distinct kind of actor; a helper mirroring an
-  owner runs an extra protocol instance bound to that owner's secret.
+  owner runs an extra protocol instance bound to that owner's secret. While a
+  member that joined is handed the group over, it keeps taking the pairing
+  channel it joined on until the source reaches it on the group channel
+  (SDK 0.1.0), so that channel stays routed to it too.
+- Every provisioned actor advertises that it **follows key rotation**
+  (`KeyRotation::Preferred`, SDK 1.0). A helper never starts a rotation, so
+  this only lets an owner that turned rotation on move its channel forward.
 - A helper can be toggled offline (`POST /api/v1/helpers/{id}/toggle-status`) to
   simulate an unreachable peer: it discards what it receives rather than
   queueing it.
@@ -229,10 +235,46 @@ what it *can dial*.
 
 ## Backend persistence
 
-The backend persists the registry, channels, shares and secrets to SQL through
-one `sqlx` `AnyPool`: SQLite by default (compiled in, no service needed),
-Postgres when `database_url` names one. Migrations are embedded in the binary
-and applied at boot.
+The backend persists the registry, mailboxes and its own bookkeeping to SQL
+through one `sqlx` `AnyPool`: SQLite by default (compiled in, no service
+needed), Postgres when `database_url` names one. Its migrations are embedded in
+the binary and applied at boot.
+
+Where the protocol instances keep their state depends on the engine:
+
+- **SQLite:** the app's own implementations of the SDK's five store traits,
+  over the same pool (`repositories/sdk/`), including SDK 1.0's batch calls
+  (`save_many`, `remove_many`, `remove_versions_many`), each run in one
+  transaction, and its fourth secret kind, the channel `KeyRing` (migration
+  `0008`). Every row carries `actor_id` beside `secret_id`.
+- **Postgres:** the SDK's `derec-postgres-sqlx` plugin
+  (`repositories/sdk/postgres.rs`). The plugin keys rows by `secret_id` alone,
+  and two helpers mirroring one owner run instances with the same `secret_id`,
+  so each backend-run actor gets its own schema, `derec_<actor id without
+  hyphens>`, over one shared pool. A schema is created and migrated (the
+  plugin's `run_migrations`) when its actor first starts, and every existing
+  helper's schema is migrated at boot before any instance is built; a failure
+  stops the boot. Erasing a participant drops its schema. The share store is
+  wrapped (`AppRulesShareStore`) so the app's simulated helper faults still
+  apply. The app's own store tables stay in the database unused, and state in
+  them is not carried over.
+
+Which earlier version helpers keep (`keepVersion`) is the library's choice
+from SDK 1.0.0-alpha.5, made from the round outcomes it keeps in the state
+store; no store answers it, on the node or in the browser.
+
+The app never reads store tables, its own or the plugin's, to answer its own
+questions. `repositories/protocol_index.rs` is the app's record of what each
+helper runs, written when the app learns it: every protocol instance (the own
+one when the actor starts, a replica instance when it is created) and every
+contact it mints, with when, until the contact pairs or its lifetime ends
+(`protocol_instances`, `minted_contacts`; the same tables on both engines).
+Boot recovery rebuilds replica instances and contact routes from it.
+`repositories/protocol_records.rs` answers the per-actor questions (roster
+shared keys, held channels) through the SDK store traits, for each instance
+the index lists. The index was not backfilled when it was added (migration
+`0010`): a node upgraded with replica instances or unpaired contacts does not
+restore those at its next restart.
 
 On boot the node **recovers**: every hosted helper becomes a running actor
 again, with the identity, `replica_id` and settings it had; every browser

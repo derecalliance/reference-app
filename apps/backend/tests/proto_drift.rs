@@ -54,17 +54,22 @@ fn pinned() -> Pinned {
     let dep = &parsed["dependencies"]["derec-proto"];
 
     if let Some(version) = dep.as_str() {
-        return Pinned::Release(version.to_owned());
+        return Pinned::Release(exact(version));
     }
     if let Some(path) = dep.get("path").and_then(toml::Value::as_str) {
         return Pinned::Path(manifest_dir().join(path));
     }
-    Pinned::Release(
+    Pinned::Release(exact(
         dep.get("version")
             .and_then(toml::Value::as_str)
-            .expect("derec-proto needs a version or a path")
-            .to_owned(),
-    )
+            .expect("derec-proto needs a version or a path"),
+    ))
+}
+
+/// The release a requirement names: the SDK is pinned exactly (`=1.0.0-alpha.5`),
+/// and the registry directory carries the bare version.
+fn exact(requirement: &str) -> String {
+    requirement.trim_start_matches('=').to_owned()
 }
 
 /// Find the extracted crate source under any registry directory.

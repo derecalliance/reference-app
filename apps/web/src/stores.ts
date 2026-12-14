@@ -58,7 +58,7 @@ function channelLinkKey(ns: string, secretId: string): string {
   return `${partition(ns, secretId)}:channel-links`
 }
 
-function secretKey(ns: string, secretId: string, channelId: string, kind: 0 | 1 | 2): string {
+function secretKey(ns: string, secretId: string, channelId: string, kind: SecretKindNum): string {
   return `${partition(ns, secretId)}:secret:${channelId}:${kind}`
 }
 
@@ -75,6 +75,56 @@ export function clearNamespace(ns: string): void {
     if (key && key.startsWith(prefix)) toRemove.push(key)
   }
   for (const key of toRemove) localStorage.removeItem(key)
+}
+
+/**
+ * Hand what the library hydrated for an adopted secret over to that secret's
+ * partition, and erase the rest of this device's own.
+ *
+ * A replica destination's instance runs under its own secret id, and SDK 1.0
+ * installs a mirrored copy — roster, helper keys and key rings, tracking
+ * shares, the group's channel and key, the member rows, the snapshot — into
+ * that partition (`fromSecretId`). Adopting runs the secret under the
+ * source's id (`toSecretId`) from then on, so the rows move there:
+ *
+ * 1. this device's own helper channels, the ones the mirrored roster does not
+ *    name, go with their keys and shares;
+ * 2. the in-flight protocol state goes: rounds, challenges and unpairs of the
+ *    secret being replaced;
+ * 3. every remaining row moves to the adopted partition. A share record names
+ *    the secret it was stored for, which is the partition's: it follows.
+ *
+ * Nothing outside `derec:<ns>:<fromSecretId>:` is touched. A no-op when the
+ * two ids are the same.
+ */
+export function rebindPartition(
+  ns: string,
+  fromSecretId: string,
+  toSecretId: string,
+  roster: { helperChannelIds: readonly string[] },
+): void {
+  if (fromSecretId === toSecretId) return
+
+  const keep = new Set(roster.helperChannelIds)
+  for (const channelId of loadStringArray(helperIndexKey(ns, fromSecretId))) {
+    if (!keep.has(channelId)) forgetHelperChannel(ns, fromSecretId, channelId)
+  }
+
+  const from = `${partition(ns, fromSecretId)}:`
+  const to = `${partition(ns, toSecretId)}:`
+  const keys: string[] = []
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i)
+    if (key && key.startsWith(from)) keys.push(key)
+  }
+  for (const key of keys) {
+    const rest = key.slice(from.length)
+    const value = localStorage.getItem(key)
+    localStorage.removeItem(key)
+    if (value === null || rest.startsWith('state:') || rest.startsWith('state-idx:')) continue
+    const moved = rest.startsWith('share-meta:') && value === fromSecretId ? toSecretId : value
+    storeItem(`${to}${rest}`, moved)
+  }
 }
 
 // ── Storage quota ────────────────────────────────────────────────────────────
@@ -340,6 +390,28 @@ export function makeChannelStore(namespace: string) {
       : memberIndexKey(namespace, secretId)
   }
 
+  function saveRecord(secretId: string, channelId: string, replicaId: string, bytes: Uint8Array): void {
+    storeItem(rowKey(secretId, channelId, replicaId), toBase64Url(bytes))
+    addToIndex(
+      indexKey(secretId, replicaId),
+      replicaId === HELPER_REPLICA_ID ? channelId : replicaId,
+    )
+  }
+
+  function removeRecord(secretId: string, channelId: string, replicaId: string): boolean {
+    const key = rowKey(secretId, channelId, replicaId)
+    const existed = localStorage.getItem(key) !== null
+    localStorage.removeItem(key)
+
+    const idxKey = indexKey(secretId, replicaId)
+    const dropped = replicaId === HELPER_REPLICA_ID ? channelId : replicaId
+    storeItem(
+      idxKey,
+      JSON.stringify(loadStringArray(idxKey).filter(id => id !== dropped)),
+    )
+    return existed
+  }
+
   return {
     async load(
       secretId: string,
@@ -358,11 +430,17 @@ export function makeChannelStore(namespace: string) {
       replicaId: string,
       bytes: Uint8Array,
     ): Promise<void> {
-      storeItem(rowKey(secretId, channelId, replicaId), toBase64Url(bytes))
-      addToIndex(
-        indexKey(secretId, replicaId),
-        replicaId === HELPER_REPLICA_ID ? channelId : replicaId,
-      )
+      saveRecord(secretId, channelId, replicaId, bytes)
+    },
+
+    /** `save` for each `[channelId, replicaId, bytes]` triple, in order. */
+    async saveMany(
+      secretId: string,
+      records: [channelId: string, replicaId: string, bytes: Uint8Array][],
+    ): Promise<void> {
+      for (const [channelId, replicaId, bytes] of records) {
+        saveRecord(secretId, channelId, replicaId, bytes)
+      }
     },
 
     async remove(
@@ -370,17 +448,17 @@ export function makeChannelStore(namespace: string) {
       channelId: string,
       replicaId: string,
     ): Promise<boolean> {
-      const key = rowKey(secretId, channelId, replicaId)
-      const existed = localStorage.getItem(key) !== null
-      localStorage.removeItem(key)
+      return removeRecord(secretId, channelId, replicaId)
+    },
 
-      const idxKey = indexKey(secretId, replicaId)
-      const dropped = replicaId === HELPER_REPLICA_ID ? channelId : replicaId
-      storeItem(
-        idxKey,
-        JSON.stringify(loadStringArray(idxKey).filter(id => id !== dropped)),
-      )
-      return existed
+    /** `remove` for each `[channelId, replicaId]` pair; absent ones are skipped. */
+    async removeMany(
+      secretId: string,
+      queries: [channelId: string, replicaId: string][],
+    ): Promise<void> {
+      for (const [channelId, replicaId] of queries) {
+        removeRecord(secretId, channelId, replicaId)
+      }
     },
 
     /**
@@ -641,7 +719,7 @@ export function forgetHelperChannel(namespace: string, secretId: string, channel
     storeItem(idxKey, JSON.stringify(index.filter(id => id !== channelId)))
   }
 
-  for (const kind of [0, 1, 2] as const) {
+  for (const kind of [0, 1, 2, 3] as const) {
     localStorage.removeItem(secretKey(namespace, secretId, channelId, kind))
   }
 
@@ -797,13 +875,20 @@ function readMemberName(record: Record<string, unknown> | null): string | null {
 
 // ── Secret store ─────────────────────────────────────────────────────────────
 
-// kind 0 = SharedKey (32 raw bytes), kind 1 = PairingSecret (ephemeral), kind 2 = PairingContact (ephemeral)
+/**
+ * kind 0 = SharedKey (32 raw bytes), 1 = PairingSecret (ephemeral),
+ * 2 = PairingContact (ephemeral), 3 = KeyRing (SDK 1.0: the channel's key
+ * chain once key rotation moved it, opaque bytes of any length; the SharedKey
+ * row mirrors its newest key).
+ */
+type SecretKindNum = 0 | 1 | 2 | 3
+
 export function makeSecretStore(namespace: string) {
   return {
     async load(
       secretId: string,
       channelId: string,
-      kind: 0 | 1 | 2,
+      kind: SecretKindNum,
     ): Promise<Uint8Array | null> {
       const val = localStorage.getItem(secretKey(namespace, secretId, channelId, kind))
       return val ? fromBase64Url(val) : null
@@ -819,7 +904,7 @@ export function makeSecretStore(namespace: string) {
     async loadMany(
       secretId: string,
       channelIds: string[],
-      kind: 0 | 1 | 2,
+      kind: SecretKindNum,
     ): Promise<Array<Uint8Array | null>> {
       return channelIds.map(channelId => {
         const val = localStorage.getItem(secretKey(namespace, secretId, channelId, kind))
@@ -830,14 +915,34 @@ export function makeSecretStore(namespace: string) {
     async save(
       secretId: string,
       channelId: string,
-      kind: 0 | 1 | 2,
+      kind: SecretKindNum,
       value: Uint8Array,
     ): Promise<void> {
       storeItem(secretKey(namespace, secretId, channelId, kind), toBase64Url(value))
     },
 
-    async remove(secretId: string, channelId: string, kind: 0 | 1 | 2): Promise<void> {
+    /** `save` for each `[channelId, kind, value]` triple, in order. */
+    async saveMany(
+      secretId: string,
+      entries: [channelId: string, kind: SecretKindNum, value: Uint8Array][],
+    ): Promise<void> {
+      for (const [channelId, kind, value] of entries) {
+        storeItem(secretKey(namespace, secretId, channelId, kind), toBase64Url(value))
+      }
+    },
+
+    async remove(secretId: string, channelId: string, kind: SecretKindNum): Promise<void> {
       localStorage.removeItem(secretKey(namespace, secretId, channelId, kind))
+    },
+
+    /** `remove` for each `[channelId, kind]` pair; absent ones are skipped. */
+    async removeMany(
+      secretId: string,
+      entries: [channelId: string, kind: SecretKindNum][],
+    ): Promise<void> {
+      for (const [channelId, kind] of entries) {
+        localStorage.removeItem(secretKey(namespace, secretId, channelId, kind))
+      }
     },
   }
 }
@@ -940,26 +1045,7 @@ export function loadRawShare(
 
 // ── Share store ──────────────────────────────────────────────────────────────
 
-/**
- * The owner's answer to `ShareStore.keepVersion` (SDK 0.0.10): the one version
- * other than `version` every helper keeps once the round distributing it
- * lands, `0` for none. It must be below `version`.
- *
- * Injected rather than computed here: only the secret knows which versions
- * committed, and the store has no view of the secret record. See
- * `secret/keepVersion.ts` for the policy the app plugs in.
- */
-export type KeepVersionSource = (secretId: string, version: number) => number
-
-export interface ShareStoreOptions {
-  /**
-   * Defaults to the version just below, the newest that may have committed —
-   * right for an instance that never acts as an owner (a probe, a test).
-   */
-  keepVersion?: KeepVersionSource
-}
-
-export function makeShareStore(namespace: string, options: ShareStoreOptions = {}) {
+export function makeShareStore(namespace: string) {
   // Read one share from storage, or null if absent. The secret id is the
   // partition key, so it needs no separate metadata record.
   function readShare(secretId: string, channelId: string, version: number): Share | null {
@@ -984,6 +1070,79 @@ export function makeShareStore(namespace: string, options: ShareStoreOptions = {
     return loadNumberArray(channelVersionsKey(namespace, secretId, channelId))
   }
 
+  /** Every share stored on `channelIds`, each with its channel. */
+  function sharesOn(
+    secretId: string,
+    channelIds: string[],
+    versions: number[],
+  ): [channelId: string, share: Share][] {
+    const versionFilter = versions.length > 0 ? new Set(versions) : null
+    const result: [channelId: string, share: Share][] = []
+    for (const channelId of channelIds) {
+      for (const v of versionsFor(secretId, channelId)) {
+        if (versionFilter && !versionFilter.has(v)) continue
+        const share = readShare(secretId, channelId, v)
+        if (share) result.push([channelId, share])
+      }
+    }
+    return result
+  }
+
+  function writeShare(secretId: string, channelId: string, share: Share): void {
+    storeItem(
+      shareDataKey(namespace, secretId, channelId, share.version),
+      toBase64Url(share.bytes),
+    )
+    // `share.secretId` is the Owner's, which for a Helper differs from the
+    // partition it is filed under.
+    storeItem(
+      shareMetaKey(namespace, secretId, channelId, share.version),
+      share.secretId,
+    )
+    // Persisted as given and returned unchanged, as the SDK requires; a
+    // re-save without them must not leave a stale count behind.
+    const counts: StoredShareCounts = {
+      ...(share.subshares != null ? { subshares: share.subshares } : {}),
+      ...(share.threshold != null ? { threshold: share.threshold } : {}),
+    }
+    const countsKey = shareCountsKey(namespace, secretId, channelId, share.version)
+    if (Object.keys(counts).length > 0) storeItem(countsKey, JSON.stringify(counts))
+    else localStorage.removeItem(countsKey)
+
+    const cKey = channelVersionsKey(namespace, secretId, channelId)
+    const storedVersions = loadNumberArray(cKey)
+    if (!storedVersions.includes(share.version)) {
+      storedVersions.push(share.version)
+      storeItem(cKey, JSON.stringify(storedVersions))
+    }
+    addToIndex(shareChannelsKey(namespace, secretId), channelId)
+  }
+
+  function dropVersions(secretId: string, channelId: string, versions: number[]): void {
+    if (versions.length === 0) return
+    const doomed = new Set(versions)
+    for (const v of doomed) {
+      removeShareRecords(namespace, secretId, channelId, v)
+    }
+
+    const cKey = channelVersionsKey(namespace, secretId, channelId)
+    const stored = loadNumberArray(cKey)
+    const kept = stored.filter(v => !doomed.has(v))
+    if (kept.length === stored.length) return
+    if (kept.length > 0) {
+      storeItem(cKey, JSON.stringify(kept))
+      return
+    }
+    // Nothing left on the channel: drop it from the index too, exactly as
+    // `removeChannel` leaves it, so `latestVersion` and discovery do not walk
+    // an empty entry.
+    localStorage.removeItem(cKey)
+    const channels = loadStringArray(shareChannelsKey(namespace, secretId)).filter(
+      (c) => c !== channelId,
+    )
+    storeItem(shareChannelsKey(namespace, secretId), JSON.stringify(channels))
+  }
+
   return {
     /**
      * Load shares stored on a single channel. An empty `versions` array means
@@ -1000,25 +1159,18 @@ export function makeShareStore(namespace: string, options: ShareStoreOptions = {
     },
 
     /**
-     * Load shares across several channels in one call. Recovery feeds this the
-     * set from the channel store's `linkedChannels`. Flat list — version-dedup
+     * Load shares across several channels in one call, each paired with the
+     * channel it is stored under (SDK 1.0). Recovery feeds this the set from
+     * the channel store's `linkedChannels`; the owner reads every confirmed
+     * helper's tracking share with it when a round completes. Version-dedup
      * is the caller's concern.
      */
     async loadMany(
       secretId: string,
       channelIds: string[],
       versions: number[],
-    ): Promise<Share[]> {
-      const versionFilter = versions.length > 0 ? new Set(versions) : null
-      const result: Share[] = []
-      for (const channelId of channelIds) {
-        for (const v of versionsFor(secretId, channelId)) {
-          if (versionFilter && !versionFilter.has(v)) continue
-          const share = readShare(secretId, channelId, v)
-          if (share) result.push(share)
-        }
-      }
-      return result
+    ): Promise<[channelId: string, share: Share][]> {
+      return sharesOn(secretId, channelIds, versions)
     },
 
     /**
@@ -1026,37 +1178,18 @@ export function makeShareStore(namespace: string, options: ShareStoreOptions = {
      * versions. Used by discovery to enumerate holdings.
      */
     async loadAll(secretId: string, channelIds: string[]): Promise<Share[]> {
-      return this.loadMany(secretId, channelIds, [])
+      return sharesOn(secretId, channelIds, []).map(([, share]) => share)
     },
 
     async save(secretId: string, channelId: string, share: Share): Promise<void> {
-      storeItem(
-        shareDataKey(namespace, secretId, channelId, share.version),
-        toBase64Url(share.bytes),
-      )
-      // `share.secretId` is the Owner's, which for a Helper differs from the
-      // partition it is filed under.
-      storeItem(
-        shareMetaKey(namespace, secretId, channelId, share.version),
-        share.secretId,
-      )
-      // Persisted as given and returned unchanged, as the SDK requires; a
-      // re-save without them must not leave a stale count behind.
-      const counts: StoredShareCounts = {
-        ...(share.subshares != null ? { subshares: share.subshares } : {}),
-        ...(share.threshold != null ? { threshold: share.threshold } : {}),
-      }
-      const countsKey = shareCountsKey(namespace, secretId, channelId, share.version)
-      if (Object.keys(counts).length > 0) storeItem(countsKey, JSON.stringify(counts))
-      else localStorage.removeItem(countsKey)
+      writeShare(secretId, channelId, share)
+    },
 
-      const cKey = channelVersionsKey(namespace, secretId, channelId)
-      const storedVersions = loadNumberArray(cKey)
-      if (!storedVersions.includes(share.version)) {
-        storedVersions.push(share.version)
-        storeItem(cKey, JSON.stringify(storedVersions))
+    /** `save` for each `[channelId, share]` pair, in order. */
+    async saveMany(secretId: string, entries: [channelId: string, share: Share][]): Promise<void> {
+      for (const [channelId, share] of entries) {
+        writeShare(secretId, channelId, share)
       }
-      addToIndex(shareChannelsKey(namespace, secretId), channelId)
     },
 
     /**
@@ -1098,33 +1231,20 @@ export function makeShareStore(namespace: string, options: ShareStoreOptions = {
      * channels and partitions are never touched.
      */
     async removeVersions(secretId: string, channelId: string, versions: number[]): Promise<void> {
-      if (versions.length === 0) return
-      const doomed = new Set(versions)
-      for (const v of doomed) {
-        removeShareRecords(namespace, secretId, channelId, v)
-      }
-
-      const cKey = channelVersionsKey(namespace, secretId, channelId)
-      const stored = loadNumberArray(cKey)
-      const kept = stored.filter(v => !doomed.has(v))
-      if (kept.length === stored.length) return
-      if (kept.length > 0) {
-        storeItem(cKey, JSON.stringify(kept))
-        return
-      }
-      // Nothing left on the channel: drop it from the index too, exactly as
-      // `removeChannel` leaves it, so `latestVersion` and discovery do not walk
-      // an empty entry.
-      localStorage.removeItem(cKey)
-      const channels = loadStringArray(shareChannelsKey(namespace, secretId)).filter(
-        (c) => c !== channelId,
-      )
-      storeItem(shareChannelsKey(namespace, secretId), JSON.stringify(channels))
+      dropVersions(secretId, channelId, versions)
     },
 
-    /** Owner only — see `KeepVersionSource`. Asked once per sharing round. */
-    async keepVersion(secretId: string, version: number): Promise<number> {
-      return options.keepVersion?.(secretId, version) ?? Math.max(0, version - 1)
+    /**
+     * `removeVersions` for each `[channelId, versions]` pair — how the owner
+     * drops the proofs its settled rounds gave up, in one call.
+     */
+    async removeVersionsMany(
+      secretId: string,
+      entries: [channelId: string, versions: number[]][],
+    ): Promise<void> {
+      for (const [channelId, versions] of entries) {
+        dropVersions(secretId, channelId, versions)
+      }
     },
 
     // Called once per verification challenge this helper accepts, after the
@@ -1294,19 +1414,91 @@ function stateIndexKey(ns: string, secretId: string, kind: StateKindNum): string
   return `${partition(ns, secretId)}:state-idx:${kind}`
 }
 
+/**
+ * The elements of a JSON array, each as its own UTF-8 text, sliced out of the
+ * original rather than parsed and re-serialised: a state row can carry `u64`
+ * values as JSON numbers, and a `JSON.parse` round trip would round every one
+ * above 2**53. Strings are tracked so a bracket or comma inside one is not
+ * taken for structure.
+ */
+export function splitJsonArray(json: Uint8Array): Uint8Array[] {
+  const text = new TextDecoder().decode(json)
+  const encoder = new TextEncoder()
+  const elements: Uint8Array[] = []
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaped = false
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+    } else if (ch === '[' || ch === '{') {
+      depth++
+      if (depth === 2 && start < 0) start = i
+      if (depth === 1) continue
+    } else if (ch === ']' || ch === '}') {
+      depth--
+      if (depth === 0) {
+        if (start >= 0) elements.push(encoder.encode(text.slice(start, i).trim()))
+        break
+      }
+      continue
+    } else if (ch === ',' && depth === 1) {
+      if (start >= 0) elements.push(encoder.encode(text.slice(start, i).trim()))
+      start = -1
+      continue
+    }
+    if (depth === 1 && start < 0 && !/\s/.test(ch)) start = i
+  }
+
+  return elements
+}
+
 export function makeStateStore(namespace: string) {
+  function saveRow(secretId: string, itemJson: Uint8Array): void {
+    // The item blob carries the same discriminator fields the key blob
+    // does, so the row key is derivable without a separate key argument.
+    const fields = decodeStateKeyFields(itemJson)
+    const composite = canonicalStateKey(fields)
+
+    storeItem(
+      stateRowKey(namespace, secretId, composite),
+      toBase64Url(itemJson),
+    )
+    addToIndex(stateIndexKey(namespace, secretId, fields.kind), composite)
+  }
+
+  function removeRow(secretId: string, keyJson: Uint8Array): boolean {
+    const fields = decodeStateKeyFields(keyJson)
+    const composite = canonicalStateKey(fields)
+    const rowKey = stateRowKey(namespace, secretId, composite)
+
+    const existed = localStorage.getItem(rowKey) !== null
+    localStorage.removeItem(rowKey)
+
+    const idxKey = stateIndexKey(namespace, secretId, fields.kind)
+    const remaining = loadStringArray(idxKey).filter((c) => c !== composite)
+    storeItem(idxKey, JSON.stringify(remaining))
+
+    return existed
+  }
+
   return {
     async save(secretId: string, itemJson: Uint8Array): Promise<void> {
-      // The item blob carries the same discriminator fields the key blob
-      // does, so the row key is derivable without a separate key argument.
-      const fields = decodeStateKeyFields(itemJson)
-      const composite = canonicalStateKey(fields)
+      saveRow(secretId, itemJson)
+    },
 
-      storeItem(
-        stateRowKey(namespace, secretId, composite),
-        toBase64Url(itemJson),
-      )
-      addToIndex(stateIndexKey(namespace, secretId, fields.kind), composite)
+    /** `save` for each item of a JSON array of items (SDK 1.0). */
+    async saveMany(secretId: string, itemsJson: Uint8Array): Promise<void> {
+      for (const itemJson of splitJsonArray(itemsJson)) saveRow(secretId, itemJson)
     },
 
     async load(secretId: string, keyJson: Uint8Array): Promise<Uint8Array | null> {
@@ -1316,18 +1508,12 @@ export function makeStateStore(namespace: string) {
     },
 
     async remove(secretId: string, keyJson: Uint8Array): Promise<boolean> {
-      const fields = decodeStateKeyFields(keyJson)
-      const composite = canonicalStateKey(fields)
-      const rowKey = stateRowKey(namespace, secretId, composite)
+      return removeRow(secretId, keyJson)
+    },
 
-      const existed = localStorage.getItem(rowKey) !== null
-      localStorage.removeItem(rowKey)
-
-      const idxKey = stateIndexKey(namespace, secretId, fields.kind)
-      const remaining = loadStringArray(idxKey).filter((c) => c !== composite)
-      storeItem(idxKey, JSON.stringify(remaining))
-
-      return existed
+    /** `remove` for each key of a JSON array of keys; absent ones are skipped. */
+    async removeMany(secretId: string, keysJson: Uint8Array): Promise<void> {
+      for (const keyJson of splitJsonArray(keysJson)) removeRow(secretId, keyJson)
     },
 
     async loadAll(secretId: string, kind: StateKindNum): Promise<Uint8Array[]> {
@@ -1343,21 +1529,36 @@ export function makeStateStore(namespace: string) {
 
 /**
  * The versions of every protect round the library still holds open for
- * `secretId` — its `SharingRound` state rows (kind 3), which it writes when a
- * round is dispatched and removes when the round completes or times out.
+ * `secretId` — its `SharingRound` state rows (kind 3) without a
+ * `threshold_met`. The library writes the row when a round is dispatched;
+ * when the round completes or times out it keeps the row with only its
+ * outcome in `threshold_met` (from SDK 1.0.0-alpha.5), which it reads to
+ * choose later rounds' `keepVersion`.
  *
  * This is the only complete list. Rounds the library starts on its own — the
- * pair-completion hook, and the publish inside `verifyFingerprint` when a
- * replica or gated helper is confirmed — never pass through the app's round
- * tracker, and `verifyFingerprint` does not even return their events. Such a
+ * pair-completion hook, the publish inside `verifyFingerprint` when a gated
+ * (`NoKeys`) helper is confirmed, and from SDK 1.0 the publish after an
+ * unpair — never pass through the app's round tracker, and
+ * `verifyFingerprint` does not even return their events. Such a
  * round can stay open for a while after every helper stored its share, because
  * the library also waits on the replica leg.
  */
 export function openSharingRoundVersions(namespace: string, secretId: string): number[] {
   return loadStringArray(stateIndexKey(namespace, secretId, 3))
-    .filter(composite => localStorage.getItem(stateRowKey(namespace, secretId, composite)) !== null)
+    .filter(composite => isOpenRoundRow(localStorage.getItem(stateRowKey(namespace, secretId, composite))))
     .map(composite => Number(composite.slice('3:'.length)))
     .filter(version => Number.isSafeInteger(version) && version > 0)
+}
+
+/** Whether a stored `SharingRound` row is a round still open: present, with no outcome. */
+function isOpenRoundRow(stored: string | null): boolean {
+  if (stored === null) return false
+  try {
+    const row = JSON.parse(new TextDecoder().decode(fromBase64Url(stored))) as { threshold_met?: unknown }
+    return typeof row.threshold_met !== 'boolean'
+  } catch {
+    return true
+  }
 }
 
 /**
@@ -1366,8 +1567,8 @@ export function openSharingRoundVersions(namespace: string, secretId: string): n
  * under `UnpairAck::Required` and removed on the answer or the timeout.
  *
  * Each one is a round about to start: when the unpair completes, inside
- * `process` or `tick`, the app publishes a new version to the helpers that
- * remain (`SecretRuntime.publishAfterUnpair`).
+ * `process` or `tick`, the library publishes a new version to the helpers
+ * that remain (SDK 1.0).
  */
 export function pendingUnpairChannelIds(namespace: string, secretId: string): string[] {
   return loadStringArray(stateIndexKey(namespace, secretId, 2))

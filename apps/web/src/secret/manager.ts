@@ -5,7 +5,7 @@ import { apiGetActors, type BEActorWithStatus } from '../api'
 import { isReplicaChannel } from '../ownerPairing'
 import { loadReplicaState } from '../replicaFlows'
 import type { ToastOrigin } from '../toastBus'
-import type { Secret, SecretNotification } from '../types'
+import type { Secret, SecretActivity } from '../types'
 import { SecretRuntime } from './runtime'
 import type { SecretLogger, SecretNotifier, SecretRuntimeDeps, SecretRuntimeState } from './types'
 
@@ -36,11 +36,11 @@ export interface SecretEntry {
   replicaCount: number
   /** Open attention items — what the row's badge counts. */
   attention: number
-  /** What the secret told the owner, newest first — the header bell lists these. */
-  notifications: readonly SecretNotification[]
+  /** What happened to the secret, newest first — the header bell lists the ones carrying an alert. */
+  activity: readonly SecretActivity[]
 }
 
-const NO_NOTIFICATIONS: readonly SecretNotification[] = []
+const NO_ACTIVITY: readonly SecretActivity[] = []
 
 /** An exclusive per-secret lock; `null` from `acquire` means another tab holds it. */
 export interface SecretLocks {
@@ -643,7 +643,7 @@ export class SecretManager {
       replicaCount: Object.keys(loadReplicaState(v.id).channels).length,
       attention: slot.attention,
       // The record's own array, so an unchanged list keeps the row unchanged.
-      notifications: v.notifications ?? NO_NOTIFICATIONS,
+      activity: v.activity ?? NO_ACTIVITY,
     }
   }
 }
@@ -657,7 +657,7 @@ function sameEntry(a: SecretEntry, b: SecretEntry): boolean {
     a.pairedCount === b.pairedCount &&
     a.bagVersion === b.bagVersion &&
     a.replicaCount === b.replicaCount &&
-    a.notifications === b.notifications &&
+    a.activity === b.activity &&
     a.attention === b.attention
   )
 }

@@ -32,7 +32,6 @@ import {
 import { NodeUnreachableError, fromBase64Url, pollMailbox, type MailboxMessage } from '../derecApi'
 import type { PendingPairingConfirmation } from '../inboundPairing'
 import { bagVersionOf, replicaGroupFromStore, updateBagVersion } from '../owner/bag'
-import { committedVersionsOf } from '../owner/heldShares'
 import {
   asNonOkStatus,
   eventsOfFailedProcess,
@@ -51,6 +50,7 @@ import {
   protectVersionFrom,
   type ProtocolInstance,
 } from '../owner/protocol'
+import { recognitionMessageOf, withRecognitionMessage } from '../owner/recognitionMessage'
 import { removeRecoveryFailure, upsertRecoveryFailure } from '../owner/recoveryFailures'
 import {
   describeVerifyFailure,
@@ -60,7 +60,13 @@ import {
 import { isShareTarget } from '../ownerPairing'
 import { bagBytes, bagSizeProblem } from '../owner/secretLimits'
 import { cleanupCandidates, type CleanupCriterion } from '../owner/proofCleanup'
-import { defaultWeightFor, resolvePublishPolicy, type PublishPolicy, type ThresholdSetting } from '../owner/publishPolicy'
+import {
+  DEFAULT_RETAINED_VERSIONS,
+  defaultWeightFor,
+  resolvePublishPolicy,
+  type PublishPolicy,
+  type ThresholdSetting,
+} from '../owner/publishPolicy'
 import { thresholdFor } from '../owner/sharingSettings'
 import { describeSchedule, isVerificationDue, scheduleIntervalMs, type VerificationSchedule } from '../owner/verificationSchedule'
 import { DEFAULT_WEIGHT } from '../owner/weights'
@@ -113,11 +119,11 @@ import {
   readHelperChannelStatus,
   storedHelperWeights,
   takeStorageQuotaFailure,
-  type KeepVersionSource,
   type ProofVersionUsage,
 } from '../stores'
 import { getOrCreateReplicaId } from '../replicaIdentity'
 import type {
+  ActivityPartyState,
   AutoVerificationResult,
   BagVersion,
   CorruptShareReport,
@@ -130,6 +136,17 @@ import type {
   SecretConfig,
 } from '../types'
 import { foldEvent, type FoldContext } from './fold'
+import {
+  pairingKey,
+  publishKey,
+  recordEventActivity,
+  recoverKey,
+  requestKey,
+  settleVerificationIfAnswered,
+  withSilentParties,
+  verifyKey,
+  type EventDelivery,
+} from './fold/activity'
 import { withoutChannel } from './fold/pairing'
 import {
   endpointProblem,
@@ -146,8 +163,14 @@ import type { CommandContext } from './commands/context'
 import { restoreSecret } from './commands/restore'
 import { routeActionRequired, type InboundContext } from './inbound'
 import { sentAtOf } from './replayGuard'
-import { keepVersionFor, retentionPreview } from './keepVersion'
-import { autoVerificationResult, withNotification, withNotificationsRead } from './notifications'
+import {
+  autoVerificationResult,
+  openActivity,
+  withActivity,
+  withActivityUpdate,
+  withAlertsRead,
+  type ActivityUpdate,
+} from './activity'
 import { replicaConflictBlockReason } from './replicaConflict'
 import { roundInProgressReason } from './roundGate'
 import { replicaMembershipProblem } from './replicaMembership'
@@ -158,7 +181,6 @@ import type {
   AttentionKind,
   IdentityUpdate,
   ProtectRoundResult,
-  PublishChoice,
   PublishContext,
   CleanupContext,
   StoreShareRequest,
@@ -228,6 +250,14 @@ const REJECTIONS: Record<
   },
 }
 
+/** The activity key each kind of request was recorded under — see `secret/inbound.ts`. */
+const REQUEST_KEYS: Record<Exclude<AttentionKind, 'replica-adoption'>, (channelId: string, version?: number) => string> = {
+  pairing: channelId => requestKey('pair', channelId),
+  'store-share': (channelId, version) => requestKey('store', channelId, version),
+  'verify-share': (channelId, version) => requestKey('prove', channelId, version),
+  unpair: channelId => requestKey('unpair', channelId),
+}
+
 export class SecretRuntime {
   readonly localSecretId: string
 
@@ -258,18 +288,15 @@ export class SecretRuntime {
    * commands that start a round and the event handlers that resolve it.
    */
   private readonly rounds = new RoundTracker()
-  /**
-   * The earlier version the owner picked for the `start` in flight, in "choose
-   * at each publish" mode. The library asks for the `keepVersion` from inside
-   * that call, before the app knows the version it takes, so the pick is held
-   * for the call and filed by version when the library asks.
-   */
-  private pendingKeepSelection: number | null = null
-  /** Picks filed by the version the library asked about. */
-  private readonly keepSelections = new Map<number, number>()
-
   /** What event handlers may reach. Built once; every member reads live state. */
   private readonly foldContext: FoldContext
+  /**
+   * The events `tick()` and `process()` produced, by identity — which path
+   * delivered an event is sometimes all that tells its meaning apart. See
+   * `EventDelivery`.
+   */
+  private readonly tickEvents = new WeakSet<DeRecEvent>()
+  private readonly inboundEvents = new WeakSet<DeRecEvent>()
   /** What inbound-request routing may reach. Built once, like `foldContext`. */
   /** Everything but what each routed message brings: its send time, and its instance's update clock. */
   private readonly inboundContext: Omit<InboundContext, 'sentAt' | 'channelUpdates'>
@@ -308,6 +335,8 @@ export class SecretRuntime {
    * view shows it durably rather than as a toast that scrolls away.
    */
   private autoSyncOutcome: UnresolvedAutomaticSync | null = null
+  /** The node's roster as last applied — what replica rows are projected from. */
+  private lastRoster: readonly BEActorWithStatus[] = []
 
   /**
    * Owns both replica sync paths: the automatic round the first time a
@@ -353,13 +382,6 @@ export class SecretRuntime {
   private pendingInbound: MailboxMessage[] = []
   /** Set when browser storage refused a write while a batch was processed. */
   private batchStorageFailure: string | null = null
-  /**
-   * Helpers whose unpair completed while they held a share of this secret,
-   * by name, until `publishAfterUnpair` gives the ones that remain a version
-   * the removed helper holds no share of. The library leaves that to the
-   * application.
-   */
-  private unpairedShareHolders: string[] = []
   /** Named reasons the drain must not run, beyond open attention items. */
   private readonly pauseReasons = new Set<string>()
   /**
@@ -496,7 +518,6 @@ export class SecretRuntime {
       withLock: fn => this.withLock(fn),
       fold: (current, event) => this.applyEvent(current, event),
       adoptInstance: instance => this.adoptInstance(instance),
-      keepVersion: this.keepVersion,
     }
 
     this.catchUp = new ReplicaCatchUp({
@@ -547,33 +568,6 @@ export class SecretRuntime {
     pairingCompleted: (channelId, secret) => this.view.pairingCompleted?.(channelId, secret),
     unpairSettled: channelId => this.view.unpairSettled?.(channelId),
     channelsLinked: () => this.view.channelsLinked?.(),
-  }
-
-  /**
-   * The secret's answer to the library's per-round `keepVersion` question — the
-   * one earlier version helpers keep — read from the record at the moment the
-   * round is built, whichever flow started it. See `secret/keepVersion.ts`.
-   *
-   * Logged, because what it decides happens on the helpers' side, out of
-   * sight: the console is the only place a developer can see which versions a
-   * round told them to drop.
-   */
-  private readonly keepVersion: KeepVersionSource = (secretId, version) => {
-    if (this.pendingKeepSelection !== null && !this.keepSelections.has(version)) {
-      this.keepSelections.set(version, this.pendingKeepSelection)
-    }
-    const kept = keepVersionFor(this.secret, secretId, version, this.keepSelections.get(version))
-    this.deps.log({
-      role: 'owner',
-      flow: 'sharing',
-      step: 'keep_version',
-      description:
-        kept === 0
-          ? `Round v${version}: helpers keep only v${version} and drop every other version of this secret`
-          : `Round v${version}: helpers keep v${kept} and v${version} and drop every other version of this secret`,
-      payload: { secretId, version, keepVersion: kept },
-    })
-    return kept
   }
 
   /** The outside world, defaulted to the real backend. */
@@ -755,8 +749,15 @@ export class SecretRuntime {
     if (!this.rounds.abandonRound(version)) return // already resolved
     this.clearWatchdog()
 
+    const rolledBack = withActivityUpdate(this.secret, publishKey(version), open => ({
+      status: 'failed',
+      title: `v${version} was not published`,
+      detail: `Too few helpers stored their shares to reach the threshold (${reason}), so the secret stays at the version before.`,
+      parties: (open.parties ?? []).flatMap(p => (p.state === 'waiting' ? [{ ...p, state: 'timeout' as const }] : [])),
+      alert: 'critical',
+    }))
     this.commit({
-      ...this.secret,
+      ...rolledBack,
       participants: settleUnansweredShares(this.secret.participants, version),
     })
 
@@ -995,11 +996,19 @@ export class SecretRuntime {
    * A copy pushed before this device confirmed was dropped, not held, and
    * confirming does not replay it: the destination asks the group for it
    * instead, until it lands — the source may confirm minutes later. What comes
-   * back lands through the ordinary fold, as an offer. A source already holds
-   * the secret, so it is not eligible and nothing starts.
+   * back lands through the ordinary fold, as an offer. On a source, it starts
+   * the first sync that releases the secret to the destination.
    */
   replicaChannelConfirmed(channelId: string): void {
     const record = loadReplicaState(this.secret.id).channels[channelId]
+    if (record?.role === 'replica_source') {
+      // From SDK 0.1.0 the source's confirmation publishes nothing: the app's
+      // first sync is the release. Started now rather than on the next roster
+      // poll, so it is under way before the person's next action, as the
+      // library's own publish used to be.
+      void this.replicaTrigger.observe(replicaViews(this.lastRoster, loadReplicaState(this.secret.id)))
+      return
+    }
     if (record?.role !== 'replica_destination') return
     this.catchUp.start(channelId)
   }
@@ -1070,9 +1079,9 @@ export class SecretRuntime {
         ownTransportUri: this.secret.transport.uri,
         communicationInfo: { name: this.secret.name },
         threshold: this.secret.minParticipants,
-        keepVersion: this.keepVersion,
         timeoutSecs: config.protocolTimeoutSecs,
         unpairAck: config.unpairAck,
+        keyRotation: config.keyRotation,
         replicaId: getOrCreateReplicaId(this.secret.id),
         relayActorId: this.secret.id,
         // See `BuildProtocolOptions.autoReplyTo`: needed to announce a new
@@ -1338,7 +1347,6 @@ export class SecretRuntime {
       if (messages.length === 0) return
 
       await this.withLock(() => this.processBatch(messages))
-      await this.publishAfterUnpair()
     } catch (err) {
       this.deps.notify.error('Polling loop error', err)
     } finally {
@@ -1405,6 +1413,7 @@ export class SecretRuntime {
         failure = { error: err }
         events = eventsOfFailedProcess(err)
       }
+      for (const event of events) this.inboundEvents.add(event)
       if (events.length === 0 && failure === null) {
         // Not an error — a reply to a request this device no longer tracks,
         // typically one sent before a claim or a reload — but never silent:
@@ -1468,7 +1477,6 @@ export class SecretRuntime {
         // An outgoing unpair either went through or was refused; either way the
         // in-flight marker is no longer accurate.
         if ((event.type === 'Unpaired' || event.type === 'UnpairRejected') && event.channel_id) {
-          if (event.type === 'Unpaired') this.noteUnpaired(initial, event.channel_id)
           this.effects.unpairSettled(event.channel_id)
         }
       }
@@ -1524,7 +1532,7 @@ export class SecretRuntime {
       // forgotten now rather than left for the sweep. (The batch holds the lock.)
       const refused = nonOk.channelId
       if (refused && this.secret.pendingPairings.some(p => p.channelId.toString() === refused)) {
-        this.forgetPendingChannels([refused], `the peer refused the pairing (status ${nonOk.status})`)
+        this.forgetPendingChannels([refused], `the peer refused the pairing (status ${nonOk.status})`, 'refused')
       }
     } else if (isUnknownChannelError(err)) {
       // Expected, not a fault: mailboxes are store-and-forward, so a peer still
@@ -1643,6 +1651,7 @@ export class SecretRuntime {
         if (!protocol) return
 
         const events = Array.from(await protocol.tick())
+        for (const event of events) this.tickEvents.add(event)
         // Stands in for the library's automatic sweep, which is disabled so a
         // human-paced fingerprint comparison is not deleted mid-flow.
         const swept = await protocol.removeExpiredChannels(PENDING_CHANNEL_TTL_SECS)
@@ -1670,13 +1679,12 @@ export class SecretRuntime {
           if (isRecoveryDecision(event)) this.setBusy(false)
           // An unpair that timed out completes here.
           if ((event.type === 'Unpaired' || event.type === 'UnpairRejected') && event.channel_id) {
-            if (event.type === 'Unpaired') this.noteUnpaired(initial, event.channel_id)
             this.effects.unpairSettled(event.channel_id)
           }
         }
         if (updated !== initial) this.commit(updated)
       })
-      await this.publishAfterUnpair()
+      this.settleExpiredVerifications()
       this.refreshAgingContact()
     } catch (err) {
       this.deps.notify.error('Protocol tick failed', err)
@@ -1850,6 +1858,18 @@ export class SecretRuntime {
       )
       const channelId = pairingChannelIdFrom(events)
       if (pending) this.addPendingPairing(channelId, pending.participantId, pending.peerTransportUri)
+      const name = peerName || 'a new peer'
+      this.commit(
+        withActivity(this.secret, {
+          kind: 'pairing',
+          key: pairingKey(channelId.toString()),
+          status: 'in_progress',
+          title: `Pairing with ${name}`,
+          detail: `Waiting for ${name} to answer.`,
+          parties: [{ ref: channelId.toString(), name, state: 'waiting' }],
+          link: 'participants',
+        }),
+      )
       return channelId
     })
   }
@@ -1904,7 +1924,11 @@ export class SecretRuntime {
    * Forget `Pending` channel records — never a channel past `Pending` — and
    * the pending-pairing entries naming them. The caller holds the lock.
    */
-  private forgetPendingChannels(channelIds: readonly string[], reason: string): void {
+  private forgetPendingChannels(
+    channelIds: readonly string[],
+    reason: string,
+    outcome: Extract<ActivityPartyState, 'refused' | 'timeout' | 'failed'> = 'failed',
+  ): void {
     const doomed = channelIds.filter(
       id => readHelperChannelStatus(this.namespace, this.partition, id) === 'Pending',
     )
@@ -1912,9 +1936,21 @@ export class SecretRuntime {
     for (const channelId of doomed) forgetHelperChannel(this.namespace, this.partition, channelId)
 
     const remaining = this.secret.pendingPairings.filter(p => !doomed.includes(p.channelId.toString()))
-    if (remaining.length !== this.secret.pendingPairings.length) {
-      this.commit({ ...this.secret, pendingPairings: remaining })
-    }
+    const settled = doomed.reduce(
+      (next, channelId) =>
+        withActivityUpdate(next, pairingKey(channelId), open => {
+          const name = open.parties?.[0]?.name ?? 'the peer'
+          return {
+            status: 'failed',
+            title: outcome === 'refused' ? `${name} refused the pairing` : `Pairing with ${name} did not complete`,
+            detail: `${reason.charAt(0).toUpperCase()}${reason.slice(1)}.`,
+            parties: [{ ref: channelId, name, state: outcome }],
+            alert: 'critical',
+          }
+        }),
+      remaining.length !== this.secret.pendingPairings.length ? { ...this.secret, pendingPairings: remaining } : this.secret,
+    )
+    if (settled !== this.secret) this.commit(settled)
     this.deps.log({
       role: 'owner',
       flow: 'pairing',
@@ -1948,7 +1984,7 @@ export class SecretRuntime {
           c.createdAtSecs < cutoffSecs,
       )
       .map(c => c.channelId)
-    this.forgetPendingChannels(stale, 'the peer did not answer within the protocol timeout')
+    this.forgetPendingChannels(stale, 'the peer did not answer within the protocol timeout', 'timeout')
   }
 
   /**
@@ -1999,8 +2035,6 @@ export class SecretRuntime {
       resolvesReplicaConflict?: boolean
       weights?: ReadonlyMap<string, number>
       threshold?: number
-      /** The earlier version helpers keep, as the owner picked it; see `PublishChoice.keep`. */
-      keep?: number | null
     } = {},
   ): Promise<ProtectRoundResult | null> {
     // Belt and braces behind the blocked screen: the instance still installed
@@ -2061,19 +2095,14 @@ export class SecretRuntime {
       const startedAt = Date.now()
       let startEvents: DeRecEvent[]
       try {
-        startEvents = await this.withLock(async () => {
-          this.pendingKeepSelection = options.keep ?? null
-          try {
-            return await protocol.start(FlowKind.ProtectSecret, {
-              secrets: wasmItems,
-              description: 'DeRec Secret',
-              weights,
-              threshold,
-            })
-          } finally {
-            this.pendingKeepSelection = null
-          }
-        })
+        startEvents = await this.withLock(() =>
+          protocol.start(FlowKind.ProtectSecret, {
+            secrets: wasmItems,
+            description: 'DeRec Secret',
+            weights,
+            threshold,
+          }),
+        )
       } catch (err) {
         if (takeStorageQuotaFailure(startedAt)) {
           throw new Error(
@@ -2124,7 +2153,7 @@ export class SecretRuntime {
       }
 
       // Read after the await: the drain may have committed while `start` ran.
-      const current = this.secret
+      const current = this.withStartActivity(this.secret, startEvents)
       const existingBag = current.itemBag
       // The round's recipients are the channels the library targeted, as its
       // own events name them — not every share-target row. A helper whose
@@ -2170,10 +2199,6 @@ export class SecretRuntime {
         weights: Object.fromEntries(recipients.map(h => [h.id, channelWeight(h.channelId)])),
         threshold,
       })
-      // This version is split among the helpers that remain, so it is the one
-      // an unpair still waiting to publish would have sent.
-      this.unpairedShareHolders = []
-
       // A share request that could not be delivered will never be answered:
       // its row is settled as refused now, not left waiting on the round
       // timeout behind a dialog that cannot be closed meanwhile.
@@ -2250,7 +2275,7 @@ export class SecretRuntime {
    * round itself knows (see `roundRecipients`). `null` if no round was
    * dispatched.
    */
-  async addItem(name: string, data: string, choice?: PublishChoice): Promise<PublishedRound | null> {
+  async addItem(name: string, data: string): Promise<PublishedRound | null> {
     // Per-item ids are application-level random identifiers, hex-encoded.
     const idBytes = crypto.getRandomValues(new Uint8Array(16))
     const id = Array.from(idBytes).map(b => b.toString(16).padStart(2, '0')).join('')
@@ -2259,7 +2284,7 @@ export class SecretRuntime {
     // item whose round is still open must not drop out of this one.
     const allItems = [...this.rounds.latestItems(this.secret.itemBag), newItem]
 
-    const round = await this.publishWithChoice(allItems, choice)
+    const round = await this.protect(allItems)
     if (!round) return null
 
     this.deps.log({
@@ -2277,19 +2302,43 @@ export class SecretRuntime {
   }
 
   /**
+   * Set or change the recognition message — see `owner/recognitionMessage.ts`
+   * — and distribute the new version. Returns the round as `addItem` does;
+   * `null` if no round was dispatched.
+   */
+  async setRecognitionMessage(message: string): Promise<PublishedRound | null> {
+    const current = this.rounds.latestItems(this.secret.itemBag)
+    const changing = recognitionMessageOf(current) !== undefined
+    const items = withRecognitionMessage(current, message)
+
+    const round = await this.protect(items)
+    if (!round) return null
+
+    // The message itself stays out of the log: it is as private as any item.
+    this.deps.log({
+      role: 'owner',
+      flow: 'sharing',
+      step: 'recognition_message',
+      description: `Recognition message ${changing ? 'changed' : 'set'} (v${round.version}), distributed to ${round.participants.length} participant(s) and mirrored to ${round.replicaTargets.length} replica(s)`,
+      payload: { version: round.version, secretCount: items.length },
+    })
+    return publishedRound(round)
+  }
+
+  /**
    * Drop an item from the bag and distribute the new version without it.
    *
    * Only the current version changes: earlier versions — and the shares helpers
    * hold for them — still carry it, which the confirmation dialog says. Returns
    * the round as `addItem` does; `null` if no round was dispatched.
    */
-  async removeItem(itemId: string, choice?: PublishChoice): Promise<PublishedRound | null> {
+  async removeItem(itemId: string): Promise<PublishedRound | null> {
     const current = this.rounds.latestItems(this.secret.itemBag)
     const removed = current.find(s => s.id === itemId)
     if (!removed) throw new Error('That item is no longer in the current version of the bag.')
     const remaining = current.filter(s => s.id !== itemId)
 
-    const round = await this.publishWithChoice(remaining, choice)
+    const round = await this.protect(remaining)
     if (!round) return null
 
     this.deps.log({
@@ -2316,7 +2365,7 @@ export class SecretRuntime {
       role: 'owner',
       flow: 'sharing',
       step: 'publish_policy_updated',
-      description: `Publishing settings saved: ${retentionText(next)}, ${cleanupText(next)}`,
+      description: `Publishing settings saved: ${cleanupText(next)}`,
       payload: { ...next },
     })
   }
@@ -2338,7 +2387,7 @@ export class SecretRuntime {
       step: 'protocol_settings_updated',
       description:
         `Protocol settings saved: timeout ${config.protocolTimeoutSecs}s, unpair acknowledgement ` +
-        `${config.unpairAck}` +
+        `${config.unpairAck}, key rotation ${config.keyRotation}` +
         (waiting.length > 0 ? `; ${waiting.join(' and ')} apply when this secret next starts` : ''),
       payload: { config, configOverrides },
     })
@@ -2346,8 +2395,9 @@ export class SecretRuntime {
 
   /**
    * The saved settings the running protocol instance does not use yet, named
-   * for a person: the protocol timeout (the library's replay window) and the
-   * unpair acknowledgement are fixed into the instance when it is built.
+   * for a person: the protocol timeout (the library's replay window), the
+   * unpair acknowledgement and key rotation are fixed into the instance when
+   * it is built.
    *
    * TODO: apply them at once instead — rebuild the instance when no round,
    * pairing or recovery is in flight — so a saved setting is always the one in
@@ -2359,24 +2409,13 @@ export class SecretRuntime {
     const waiting: string[] = []
     if (saved.protocolTimeoutSecs !== this.instanceSettings.protocolTimeoutSecs) waiting.push('the protocol timeout')
     if (saved.unpairAck !== this.instanceSettings.unpairAck) waiting.push('the unpair acknowledgement')
+    if (saved.keyRotation !== this.instanceSettings.keyRotation) waiting.push('key rotation')
     return waiting
   }
 
-  /**
-   * What a publish dialog starts from: the secret's policy, its committed
-   * versions newest first, the rounds still open (the library's own included),
-   * and what "keep the newest committed version" would keep and drop.
-   */
+  /** What a publish dialog starts from: the secret's policy. */
   publishContext(): PublishContext {
-    const openVersions = this.openRoundVersions()
-    return {
-      policy: resolvePublishPolicy(this.secret),
-      committedVersions: [...committedVersionsOf(this.secret.itemBag)]
-        .filter(v => !openVersions.includes(v))
-        .sort((a, b) => b - a),
-      openVersions,
-      preview: retentionPreview(this.secret),
-    }
+    return { policy: resolvePublishPolicy(this.secret) }
   }
 
   /**
@@ -2396,7 +2435,8 @@ export class SecretRuntime {
   /**
    * Why nothing that publishes may start now, or `null` — see
    * `roundInProgressReason`. An unpair awaiting the helper's answer counts:
-   * completing it publishes (`publishAfterUnpair`).
+   * from SDK 1.0 the library publishes the next version itself once it
+   * completes.
    */
   roundInProgressReason(): string | null {
     return roundInProgressReason(
@@ -2409,8 +2449,8 @@ export class SecretRuntime {
 
   /**
    * Publish the unsettled round's items again, as a new round: what the
-   * owner sees as retrying it. The new round's `keepVersion` follows the
-   * secret's rule, so helpers keep the newest committed version meanwhile.
+   * owner sees as retrying it. The library chooses which earlier version
+   * helpers keep, as for any round.
    * The record stays until a round settles fully or the owner dismisses it.
    */
   async retryUnsettledRound(): Promise<PublishedRound | null> {
@@ -2501,7 +2541,7 @@ export class SecretRuntime {
       const title = `Automatic verification of v${version.version} started`
       const detail = `${channelIds.length} helper${channelIds.length === 1 ? '' : 's'} challenged`
       this.commit(
-        withNotification(
+        withActivityUpdate(
           {
             ...this.secret,
             pendingAutoVerification: {
@@ -2512,7 +2552,8 @@ export class SecretRuntime {
               notReachedChannelIds: failedChannelIds,
             },
           },
-          { severity: 'info', title, detail, link: 'secrets' },
+          verifyKey(version.version),
+          { title: `Automatic verification of v${version.version}` },
           now,
         ),
       )
@@ -2559,10 +2600,24 @@ export class SecretRuntime {
     const title = result.passed
       ? `Automatic verification of v${result.version} passed`
       : `Automatic verification of v${result.version} failed`
+    const key = verifyKey(result.version)
+    const open = openActivity(this.secret, key)
     this.commit(
-      withNotification(
+      withActivity(
         { ...this.secret, pendingAutoVerification: undefined, lastAutoVerification: result },
-        { severity: result.passed ? 'info' : 'critical', title, detail: result.summary, link: 'secrets' },
+        {
+          kind: 'verification',
+          key,
+          status: result.passed ? 'done' : 'attention',
+          title,
+          detail: result.summary,
+          link: 'secrets',
+          alert: result.passed ? 'info' : 'critical',
+          // A helper still waiting now did not answer within the report window.
+          ...(open
+            ? { parties: (open.parties ?? []).flatMap(p => (p.state === 'waiting' ? [{ ...p, state: 'timeout' as const }] : [])) }
+            : {}),
+        },
         result.at,
       ),
     )
@@ -2577,9 +2632,30 @@ export class SecretRuntime {
     else (this.deps.notify.alert ?? this.deps.notify.error)(`${title}: ${result.summary}`)
   }
 
-  /** Mark notifications read — `ids`, or every one. */
-  markNotificationsRead(ids: readonly string[] | 'all'): void {
-    const next = withNotificationsRead(this.secret, ids)
+  /** Mark the alerts of activities read — `ids`, or every one. */
+  markAlertsRead(ids: readonly string[] | 'all'): void {
+    const next = withAlertsRead(this.secret, ids)
+    if (next !== this.secret) this.commit(next)
+  }
+
+  /**
+   * Settle each verification the owner started whose last challenges have
+   * expired unanswered: the helpers still waiting are recorded as silent. A
+   * scheduled run is settled by `finishAutoVerification` instead.
+   */
+  private settleExpiredVerifications(now = Date.now()): void {
+    const scheduled = this.secret.pendingAutoVerification?.version
+    let next = this.secret
+    for (const activity of this.secret.activity ?? []) {
+      const version = activity.status === 'in_progress' ? versionOfKey(activity.key, 'verify') : null
+      if (version === null || version === scheduled) continue
+      const expired = (activity.parties ?? []).filter(
+        p => p.state === 'waiting' && !this.rounds.isAwaitingVerification(p.ref, version, now),
+      )
+      if (expired.length === 0) continue
+      next = withActivityUpdate(next, verifyKey(version), { parties: expired.map(p => ({ ...p, state: 'timeout' })) }, now)
+      next = settleVerificationIfAnswered(next, version, now)
+    }
     if (next !== this.secret) this.commit(next)
   }
 
@@ -2595,12 +2671,10 @@ export class SecretRuntime {
   cleanupContext(): CleanupContext {
     const usage = listOwnerProofVersions(this.namespace, this.partition)
     const latest = this.newestVersion(usage)
-    const { openVersions } = this.publishContext()
     return {
       usage,
-      floor: latest === null ? null : { latest, open: openVersions },
-      criterion: this.cleanupCriterion(latest),
-      helperKeep: latest === null ? null : this.latestKeepVersion(latest),
+      floor: latest === null ? null : { latest, open: this.openRoundVersions() },
+      criterion: this.cleanupCriterion(),
       helperChannels: ownerHelperChannelIds(this.namespace, this.partition).length,
     }
   }
@@ -2620,26 +2694,12 @@ export class SecretRuntime {
   }
 
   /**
-   * The secret's cleanup criterion, resolved against what the latest round
-   * told helpers to keep. Manual mode previews by "follow what helpers keep".
+   * The secret's cleanup criterion. In manual mode "Select by rule" selects by
+   * the number automatic cleanup starts from.
    */
-  private cleanupCriterion(latest: number | null): CleanupCriterion {
+  private cleanupCriterion(): CleanupCriterion {
     const cleanup = resolvePublishPolicy(this.secret).proofCleanup
-    if (cleanup.mode === 'auto' && cleanup.criterion === 'lastN') return { kind: 'lastN', n: cleanup.n }
-    if (latest === null) return { kind: 'retention', keep: null }
-    return { kind: 'retention', keep: this.latestKeepVersion(latest) }
-  }
-
-  /**
-   * The earlier version the round that distributed `latest` told helpers to
-   * keep, or `null` when that is not known: in "choose at each publish" mode
-   * the owner's pick lives only in this session, and guessing the default
-   * could delete the copies of the version they chose.
-   */
-  private latestKeepVersion(latest: number): number | null {
-    const selection = this.keepSelections.get(latest)
-    if (resolvePublishPolicy(this.secret).helperRetention.mode === 'select' && selection === undefined) return null
-    return keepVersionFor(this.secret, this.secret.secretId, latest, selection)
+    return { kind: 'lastN', n: cleanup.mode === 'auto' ? cleanup.n : DEFAULT_RETAINED_VERSIONS }
   }
 
   /**
@@ -2721,20 +2781,8 @@ export class SecretRuntime {
       const { usage, floor, criterion } = this.cleanupContext()
       if (!floor) return
       const candidates = cleanupCandidates(usage, floor, criterion)
-      const rule = criterion.kind === 'lastN' ? `keep the last ${criterion.n}` : 'follow what helpers keep'
-      await this.removeProofs(candidates, `Automatic cleanup (${rule})`)
+      await this.removeProofs(candidates, `Automatic cleanup (keep the last ${criterion.n})`)
     })
-  }
-
-  /**
-   * Publish `items` with a dialog's choice of the version helpers keep. The
-   * threshold and weights are the secret's, set on the Channels tab.
-   */
-  private publishWithChoice(
-    items: Parameters<SecretRuntime['protect']>[0],
-    choice?: PublishChoice,
-  ): ReturnType<SecretRuntime['protect']> {
-    return this.protect(items, { keep: choice?.keep ?? null })
   }
 
   /**
@@ -2791,16 +2839,16 @@ export class SecretRuntime {
 
   /**
    * Publish the current items again as a new version, with the secret's
-   * threshold and weights and the owner's choice of the version kept.
+   * threshold and weights.
    *
    * The library records weights and the threshold only as part of a round, so
    * applying changed defaults — or any other choice — without changing the
    * items is a publish like any other.
    */
-  async republish(choice: PublishChoice): Promise<PublishedRound | null> {
+  async republish(): Promise<PublishedRound | null> {
     const items = this.rounds.latestItems(this.secret.itemBag)
     const weights = this.policyWeights()
-    const round = await this.publishWithChoice(items, choice)
+    const round = await this.protect(items)
     if (!round) return null
 
     this.deps.log({
@@ -2889,14 +2937,12 @@ export class SecretRuntime {
   async syncReplicas(reason: ReplicaSyncReason): Promise<ReplicaSyncRoundResult> {
     const items = this.rounds.latestItems(this.secret.itemBag)
     if (items.length === 0) {
+      if (reason === 'first-sync') return this.releaseEmptySecretToReplicas()
       this.deps.log({
         role: 'owner',
         flow: 'sharing',
         step: 'replica_sync_skipped',
-        description:
-          reason === 'manual'
-            ? 'A replica sync was requested, but this secret holds no items yet — there is nothing to mirror'
-            : 'A replica destination was confirmed, but this secret holds no items yet — it will receive them on the first protect round',
+        description: 'A replica sync was requested, but this secret holds no items yet — there is nothing to mirror',
         payload: { reason },
       })
       return 'nothing-to-mirror'
@@ -2922,6 +2968,34 @@ export class SecretRuntime {
         reason,
         replicas: round.replicaTargets.map(r => ({ name: r.name, channelId: r.channelId })),
       },
+    })
+    return 'dispatched'
+  }
+
+  /**
+   * Hand a newly confirmed destination the group key and the (empty) secret.
+   *
+   * From SDK 0.1.0 confirming a replica publishes nothing: a `ProtectSecret`
+   * is the decision to release the vault and the group key, and "an empty
+   * one is enough when there is nothing to share yet". Sent straight to the
+   * library rather than through `protect`, which tracks a round of items: like
+   * the publishes the library starts on its own, its events are folded as
+   * they come, and the destination adopts an empty secret it later receives
+   * every publish into.
+   */
+  private async releaseEmptySecretToReplicas(): Promise<ReplicaSyncRoundResult> {
+    const protocol = this.requireProtocol()
+    const events = await this.withLock(() =>
+      protocol.start(FlowKind.ProtectSecret, { secrets: [], description: 'DeRec Secret' }),
+    )
+    this.commitFolded(events)
+    this.deps.log({
+      role: 'owner',
+      flow: 'sharing',
+      step: 'replica_sync_on_pairing',
+      description:
+        'Replica destination confirmed — this secret holds no items yet, so an empty publish released the group key to it',
+      payload: { events: events.map(e => e.type) },
     })
     return 'dispatched'
   }
@@ -3003,6 +3077,7 @@ export class SecretRuntime {
       }
 
       startEvents = this.withDeliveryReasons(startEvents)
+      this.commit(this.withStartActivity(this.secret, startEvents))
       const failed = startEvents.flatMap(e => (e.type === 'VerifySharesFailed' ? [e] : []))
       for (const event of failed) this.rounds.endVerification(event.channel_id)
       for (const event of failed) {
@@ -3119,7 +3194,9 @@ export class SecretRuntime {
       marked++
       return { ...p, discoveryError: reason }
     })
-    if (marked > 0) this.commit({ ...this.secret, participants })
+    if (marked > 0) {
+      this.commit(withSilentParties({ ...this.secret, participants }, 'discovery', [...asked], Date.now()))
+    }
   }
 
   /**
@@ -3206,6 +3283,7 @@ export class SecretRuntime {
       }
 
       startEvents = this.withDeliveryReasons(startEvents)
+      this.commit(this.withStartActivity(this.secret, startEvents))
       const started = startEvents.flatMap(e => (e.type === 'RecoverSecretStarted' ? [e.channel_id] : []))
       if (started.length > 0) {
         // The library asks every paired helper — `RecoverSecretParams` takes no
@@ -3266,7 +3344,15 @@ export class SecretRuntime {
   private failRecovery(secretId: string, version: number, message: string): void {
     this.setBusy(false)
     this.rounds.takeRecovery()
-    const failed = this.secret
+    const failed = withActivity(this.secret, {
+      kind: 'recovery',
+      key: recoverKey(version),
+      status: 'failed',
+      title: `Recovery of v${version} failed`,
+      detail: message,
+      link: 'recovery',
+      alert: 'critical',
+    })
     this.commit({
       ...failed,
       recoveryProgress: failed.recoveryProgress
@@ -3283,7 +3369,18 @@ export class SecretRuntime {
   async restoreFromRecovered(recovered: RecoveredSecret): Promise<boolean> {
     const restored = await restoreSecret(recovered, this.commandContext)
     // The restore rewrote the replica bookkeeping the Replicas tab reads.
-    if (restored) this.effects.refreshReplicas()
+    if (restored) {
+      this.effects.refreshReplicas()
+      this.commit(
+        withActivity(this.secret, {
+          kind: 'recovery',
+          status: 'done',
+          title: `Restored v${recovered.version} from recovery`,
+          detail: `"${recovered.label}" is this secret's current version again.`,
+          link: 'secrets',
+        }),
+      )
+    }
     return restored
   }
 
@@ -3314,18 +3411,12 @@ export class SecretRuntime {
   /**
    * Evict `peerReplicaId` from the replica group.
    *
-   * Two steps. `start(UnpairReplica)` only tells every member and flags this
-   * one; the removal completes, and `ReplicaRemoved` fires, once a roster
-   * omitting it is published — which the library leaves to the application,
-   * so it is done here, as a new version of the current items. Being a
-   * publish, it waits until no round is open.
-   *
-   * Resolves `'announced'` when the secret holds no items: there is nothing to
-   * carry the roster, and the removal completes on the first publish. Should
-   * the publish fail, the announcement is out and the flag stands; the next
-   * publish completes the removal.
+   * One call from SDK 0.1.0: `start(UnpairReplica)` drops the member at once,
+   * reports `ReplicaRemoved`, and publishes the roster that omits it — an
+   * empty payload when nothing is published yet — so the app publishes
+   * nothing of its own. Being a publish, it waits until no round is open.
    */
-  async evictReplica(peerReplicaId: string): Promise<'published' | 'announced'> {
+  async evictReplica(peerReplicaId: string): Promise<void> {
     const busy = this.roundInProgressReason()
     if (busy) throw new Error(busy)
     const events = await removeReplicaMember(
@@ -3334,21 +3425,13 @@ export class SecretRuntime {
       `Removed by ${this.secret.name}`,
     )
     this.commitFolded(events)
-
-    const items = this.rounds.latestItems(this.secret.itemBag)
-    if (items.length === 0) return 'announced'
-    const round = await this.protect([...items])
-    if (!round) {
-      throw new Error('The removal was announced, but the roster without the member was not published.')
-    }
     this.deps.log({
       role: 'owner',
       flow: 'sharing',
-      step: 'replica_removal_published',
-      description: `Published v${round.version} with replica ${peerReplicaId} left out of the roster`,
-      payload: { replicaId: peerReplicaId, version: round.version },
+      step: 'replica_removed',
+      description: `Removed replica ${peerReplicaId} from the group; the library published the roster without it`,
+      payload: { replicaId: peerReplicaId, events: events.map(e => e.type) },
     })
-    return 'published'
   }
 
   /**
@@ -3392,7 +3475,8 @@ export class SecretRuntime {
    * locally when the peer is gone.
    *
    * Removing a helper that held a share publishes a new version to the helpers
-   * that remain once the unpair completes (`publishAfterUnpair`): here under
+   * that remain once the unpair completes — the library does it itself from
+   * SDK 1.0, when the remaining weights meet the threshold: here under
    * `UnpairAck::NotRequired`, otherwise when the helper's answer or the
    * acknowledgement timeout arrives. So an unpair waits, like any publish,
    * until no round is open.
@@ -3414,7 +3498,6 @@ export class SecretRuntime {
         protocol.start(FlowKind.Unpair, { channel_id: channelId, memo: `unpair ${peerName}` }),
       )
       const unpaired = events.some(e => e.type === 'Unpaired' && e.channel_id === channelId)
-      if (unpaired) this.noteUnpaired(this.secret, channelId)
       this.commitFolded(events)
       if (unpaired) this.effects.unpairSettled(channelId)
       this.deps.log({
@@ -3429,79 +3512,11 @@ export class SecretRuntime {
             .unpairAck,
         },
       })
-      await this.publishAfterUnpair()
       return { dispatched: true }
     } catch (err) {
       const reason = await this.unreachableReason(`The unpair request could not be sent to ${peerName}`, err)
       this.deps.notify.error('Failed to start unpair flow', reason, { channelId, participantId })
       return { dispatched: false, reason }
-    }
-  }
-
-  /**
-   * Queue the publish an unpair owes when the helper on `channelId` held a
-   * share of this secret. `before` is the record from before `Unpaired` was
-   * folded, which still has the helper's row.
-   */
-  private noteUnpaired(before: Secret, channelId: string): void {
-    const helper = before.participants.find(p => p.channelId === channelId)
-    if (helper && isShareTarget(helper) && helper.secretShares.length > 0) {
-      this.unpairedShareHolders.push(helper.name)
-    }
-  }
-
-  /**
-   * Publish the current items again to the helpers that remain after an
-   * unpair, so the removed helper's share belongs to a version nothing else is
-   * built on.
-   *
-   * Runs outside the protocol lock, after the drain, tick or `unpair` call
-   * that completed the unpair. While another round, unpair or flow is in
-   * flight it waits, and the next drain or tick tries again. Nothing is
-   * published when the secret holds no items, or when the remaining helpers'
-   * weights fall short of the threshold. Never throws: a failed publish is
-   * reported, and Republish… is the way to retry it.
-   */
-  private async publishAfterUnpair(): Promise<void> {
-    if (this.unpairedShareHolders.length === 0) return
-    if (this.busy || this.blockedBy || this.roundInProgressReason() !== null) return
-    const names = this.unpairedShareHolders.join(', ')
-    this.unpairedShareHolders = []
-
-    const items = this.rounds.latestItems(this.secret.itemBag)
-    const weights = [...this.policyWeights().values()]
-    const held = weights.reduce((sum, weight) => sum + weight, 0)
-    const threshold = thresholdFor(resolvePublishPolicy(this.secret), weights)
-    if (items.length === 0 || held < threshold) {
-      const why =
-        items.length === 0
-          ? 'this secret holds no items'
-          : `the remaining helpers hold ${held} subshare(s), below the threshold of ${threshold}`
-      this.deps.log({
-        role: 'owner',
-        flow: 'unpairing',
-        step: 'unpair_publish_skipped',
-        description: `No new version published after unpairing ${names}: ${why}`,
-        payload: { removed: names, items: items.length, held, threshold },
-      })
-      if (items.length > 0) {
-        this.deps.notify.info(`${names} unpaired. No new version was published: ${why}.`)
-      }
-      return
-    }
-
-    try {
-      const round = await this.protect([...items])
-      if (!round) return
-      this.deps.log({
-        role: 'owner',
-        flow: 'unpairing',
-        step: 'unpair_published',
-        description: `Published v${round.version} to the ${round.participants.length} helper(s) that remain after unpairing ${names}`,
-        payload: { removed: names, version: round.version, threshold: round.threshold },
-      })
-    } catch (err) {
-      this.deps.notify.error(`No new version was published after unpairing ${names}`, err)
     }
   }
 
@@ -3519,7 +3534,15 @@ export class SecretRuntime {
     const peer = this.secret.participants.find(p => p.channelId === channelId)
     await this.withLock(async () => {
       forgetHelperChannel(this.namespace, this.partition, channelId)
-      this.commit(withoutChannel(this.secret, channelId))
+      this.commit(
+        withActivity(withoutChannel(this.secret, channelId), {
+          kind: 'unpairing',
+          status: 'done',
+          title: `Forgot ${peer?.name ?? `channel ${channelId}`} on this device`,
+          detail: 'The peer was not told: it keeps its side of the channel and any share it holds.',
+          link: 'participants',
+        }),
+      )
     })
     this.effects.unpairSettled(channelId)
     this.effects.channelsLinked()
@@ -3610,6 +3633,7 @@ export class SecretRuntime {
     // A failed adoption left the namespace erased; reconciling into it would
     // only write state onto a secret that is gone.
     if (this.blockedBy) return
+    this.lastRoster = actors
 
     const initial = this.secret
     const onNode = new Set(actors.map(a => a.id))
@@ -4017,7 +4041,11 @@ export class SecretRuntime {
       const next = withExpiredWaits(this.identityUpdate, Date.now(), timeoutMs)
       if (next !== this.identityUpdate) {
         this.identityUpdate = next
-        this.emit()
+        const silent = Object.entries(next?.channels ?? {}).flatMap(([id, c]) => (c.outcome === 'no-answer' ? [id] : []))
+        const settled = withSilentParties(this.secret, 'identity', silent, Date.now())
+        // A commit emits; otherwise the new outcomes still need showing.
+        if (settled !== this.secret) this.commit(settled)
+        else this.emit()
       }
       this.scheduleIdentityExpiry()
     }, delay)
@@ -4267,6 +4295,11 @@ export class SecretRuntime {
           if (pairedChannelId !== null) this.effects.pairingCompleted(pairedChannelId, updated)
         } catch (err) {
           this.deps.notify.error('Failed to accept pairing request', err, { channelId: request.channelId })
+          this.settleRequest(requestKey('pair', request.channelId), {
+            status: 'failed',
+            title: `Could not accept ${request.peerName}'s pairing request`,
+            detail: errorText(err),
+          })
         }
         this.deps.log({
           role: 'owner',
@@ -4297,6 +4330,11 @@ export class SecretRuntime {
         await this.acceptAndCommit(protocol, request.action, 'Failed to accept verification request', {
           channelId: request.channelId,
           version: request.version,
+        })
+        this.settleRequest(requestKey('prove', request.channelId, request.version), {
+          status: 'done',
+          title: `Proved to ${request.peerName} that this secret holds its share of v${request.version}`,
+          detail: undefined,
         })
         this.deps.log({
           role: 'owner',
@@ -4429,8 +4467,19 @@ export class SecretRuntime {
     } catch (err) {
       this.deps.notify.error(rejection.failure, err, version === undefined ? { channelId } : { channelId, version })
     }
+    this.settleRequest(REQUEST_KEYS[item.kind](channelId, version), {
+      status: 'done',
+      title: `${rejection.verb} from ${peerName}${version === undefined ? '' : ` (v${version})`}`,
+      detail: undefined,
+    })
 
     this.resolveAttention(id)
+  }
+
+  /** Settle the activity of a counterparty's request the owner has just decided. */
+  private settleRequest(key: string, update: ActivityUpdate): void {
+    const next = withActivityUpdate(this.secret, key, update)
+    if (next !== this.secret) this.commit(next)
   }
 
   /**
@@ -4461,6 +4510,18 @@ export class SecretRuntime {
         ],
       }
       for (const event of events) updated = this.foldReporting(updated, event)
+      // Recorded here: the share is already on the list above, which is how the
+      // fold's own `ShareStored` arm tells a redelivery from a new share.
+      if (events.some(e => e.type === 'ShareStored')) {
+        updated = withActivity(updated, {
+          kind: 'helping',
+          key: requestKey('store', request.channelId, request.version),
+          status: 'done',
+          title: `Stored ${request.peerName}'s share of v${request.version}`,
+          detail: undefined,
+          link: 'shares',
+        })
+      }
       return updated
     } catch (err) {
       this.deps.notify.error('Failed to accept share-storage request', err, {
@@ -4552,12 +4613,29 @@ export class SecretRuntime {
    * threads the result forward. Public for the specs that drive it directly.
    */
   applyEvent(current: Secret, event: DeRecEvent): Secret {
-    const next = foldEvent(current, this.withDeliveryReason(event), this.foldContext)
+    const delivery: EventDelivery = this.tickEvents.has(event)
+      ? 'tick'
+      : this.inboundEvents.has(event)
+        ? 'inbound'
+        : 'local'
+    const delivered = this.withDeliveryReason(event)
+    const next = foldEvent(current, delivered, this.foldContext)
     this.cleanUpAfter(event)
     // Every event passes here, whichever path delivered it — drain, tick or a
-    // command — so this is the one place a replica catch-up can see its outcome.
+    // command — so this is the one place a replica catch-up can see its outcome,
+    // and the one place the Activity tab hears of every event.
     this.catchUp.observe(event)
-    return next
+    return recordEventActivity(current, next, delivered, { delivery, now: Date.now() })
+  }
+
+  /**
+   * `current` with the activity the dispatch results of a `start()` open — for
+   * the commands whose start events are not folded (publishing, verifying,
+   * recovering), each of which records its own round.
+   */
+  private withStartActivity(current: Secret, events: readonly DeRecEvent[]): Secret {
+    const now = Date.now()
+    return events.reduce((next, event) => recordEventActivity(next, next, event, { delivery: 'local', now }), current)
   }
 
 }
@@ -4631,27 +4709,22 @@ function publishedRound(round: ProtectRoundResult): PublishedRound {
   return { version: round.version, recipientIds: round.participants.map(p => p.id), threshold: round.threshold }
 }
 
-/** "helpers keep the newest committed version", for a log line. */
-function retentionText(policy: PublishPolicy): string {
-  return policy.helperRetention.mode === 'latestCommitted'
-    ? 'helpers keep the newest committed version'
-    : 'helpers keep the version chosen at each publish'
-}
-
 /** "verification copies cleaned up manually", for a log line. */
 function cleanupText(policy: PublishPolicy): string {
   const cleanup = policy.proofCleanup
   if (cleanup.mode === 'manual') return 'verification copies cleaned up manually'
-  return cleanup.criterion === 'retention'
-    ? 'verification copies cleaned up automatically, following what helpers keep'
-    : `verification copies cleaned up automatically, keeping the last ${cleanup.n}`
+  return `verification copies cleaned up automatically, keeping the last ${cleanup.n}`
 }
 
 /** The settings a protocol instance is built with and keeps for its life. */
-type InstanceSettings = Pick<SecretConfig, 'protocolTimeoutSecs' | 'unpairAck'>
+type InstanceSettings = Pick<SecretConfig, 'protocolTimeoutSecs' | 'unpairAck' | 'keyRotation'>
 
 function instanceSettingsOf(config: SecretConfig): InstanceSettings {
-  return { protocolTimeoutSecs: config.protocolTimeoutSecs, unpairAck: config.unpairAck }
+  return {
+    protocolTimeoutSecs: config.protocolTimeoutSecs,
+    unpairAck: config.unpairAck,
+    keyRotation: config.keyRotation,
+  }
 }
 
 /**
@@ -4665,4 +4738,10 @@ function isRecoveryDecision(event: DeRecEvent): boolean {
     event.type === 'RecoveryConflict' ||
     event.type === 'RecoveryIncomplete'
   )
+}
+
+/** The version a `<prefix>:v<n>` activity key names, or `null`. */
+function versionOfKey(key: string | undefined, prefix: string): number | null {
+  const match = key?.match(new RegExp(`^${prefix}:v(\\d+)$`))
+  return match ? Number(match[1]) : null
 }

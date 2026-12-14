@@ -496,8 +496,14 @@ impl RawDefaults {
     /// The retired `[defaults]` keys this file still sets, as dotted paths.
     fn retired_keys(&self) -> Vec<&'static str> {
         [
-            ("defaults.protocol_timeout_secs", self.protocol_timeout_secs.is_some()),
-            ("defaults.authentication_method", self.authentication_method.is_some()),
+            (
+                "defaults.protocol_timeout_secs",
+                self.protocol_timeout_secs.is_some(),
+            ),
+            (
+                "defaults.authentication_method",
+                self.authentication_method.is_some(),
+            ),
             ("defaults.unpair_ack", self.unpair_ack.is_some()),
             (
                 "defaults.auto_accept_unpair_requests",

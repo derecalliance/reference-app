@@ -48,7 +48,7 @@ RUN npm run build -- --base=/ \
 #
 # The Rust pin is the oldest toolchain the locked dependency tree builds with,
 # and matches `rust-version` in Cargo.toml. The SDK crates declare 1.88, but
-# 0.0.11 uses `if let` match guards, stable only from 1.95 (their dependencies
+# `derec-library` uses `if let` match guards, stable only from 1.95 (their dependencies
 # — `aes` 0.9 through `aes-gcm`, `enum-ordinalize` through the `ark` crates,
 # and `uuid` — already needed 1.89). `protoc` is still
 # needed — not for the SDK, which ships generated types, but for the vendored
@@ -113,7 +113,7 @@ FROM debian:bookworm-slim AS runtime
 
 # Set by scripts/publish-image.sh; VERSION follows apps/backend/Cargo.toml
 # (scripts/version.sh keeps them in step).
-ARG VERSION=0.0.11
+ARG VERSION=1.0.0-alpha.5
 ARG REVISION=unknown
 ARG CREATED=unknown
 

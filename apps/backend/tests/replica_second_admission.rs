@@ -8,13 +8,16 @@
 //! acknowledge the publish.
 //!
 //! The admission handover used to make this racy. The source's first sync to a
-//! joiner travels on the joiner's ephemeral pairing channel and hands it the
-//! group channel and key; the joiner hydrates, moves onto the group channel and
-//! drops the ephemeral one at once. Up to the unreleased 0.0.7 builds the source
-//! only moved the joiner's row when the joiner's acknowledgement came back, so a
-//! publish dispatched in between went to the ephemeral channel and was lost.
-//! The released SDK 0.0.7 moves the joiner onto the group channel as soon as
-//! the source sends the handover, which these tests pin.
+//! joiner travels on the joiner's pairing channel and hands it the group
+//! channel and key. From SDK 0.1.0 both sides keep the pairing channel and its
+//! key until the joiner answers on the group channel: the source addresses the
+//! joiner there until then, and the joiner still reads it, so a publish
+//! dispatched in between reaches it rather than being lost. These tests pin
+//! that.
+//!
+//! Confirming a replica publishes nothing from SDK 0.1.0, so `admit` releases
+//! the vault with an explicit `ProtectSecret`, as the front end's first sync
+//! does.
 //!
 //! Driven over real HTTP against `build_router`, as `helper_auto_confirm.rs`
 //! does: the actors' transport is `HttpTransport`, and the owner's mailbox is
@@ -98,6 +101,7 @@ async fn spawn_helper(state: &Arc<Node>, name: &str) -> Addr<ProvisionedActor> {
     state
         .runtime
         .spawn(&actor, &test_settings())
+        .await
         .expect("the actor starts");
 
     state
@@ -143,7 +147,9 @@ async fn register_source(state: &Arc<Node>) -> Source {
         threshold: 2,
         replica_id: Some(replica_id),
         http_client: state.http_client.clone(),
-        pool: state.pool.clone(),
+        stores: derec_backend::infrastructure::actors::protocol::ProtocolStores::Sql(
+            state.pool.clone(),
+        ),
         actor_id: actor.id,
         local_delivery: None,
         replay_guard: Default::default(),
@@ -221,9 +227,10 @@ struct Member {
     pairing_channel: u64,
 }
 
-/// Pair `helper` as a replica destination of `source` and confirm both sides,
-/// which publishes the current snapshot to it. Returns without waiting for
-/// that publish to be acknowledged.
+/// Pair `helper` as a replica destination of `source`, confirm both sides and
+/// release the vault to it with an empty `ProtectSecret` — confirming alone
+/// publishes nothing from SDK 0.1.0. Returns without waiting for that publish
+/// to be acknowledged.
 async fn admit(state: &Node, source: &mut Source, helper: &Addr<ProvisionedActor>) -> Member {
     helper
         .send(EnsureReplicaInstanceMsg {
@@ -313,6 +320,7 @@ async fn admit(state: &Node, source: &mut Source, helper: &Addr<ProvisionedActor
         .verify_fingerprint(channel, &fingerprint)
         .await
         .expect("the source's own code matches");
+    release(source).await;
 
     Member {
         replica_id,
@@ -331,7 +339,7 @@ async fn group_channel(source: &Source) -> u64 {
     let own = source.replica_id;
     members
         .iter()
-        .find(|m| m.replica_id.0 == own)
+        .find(|m| m.replica_id.get() == own)
         .map(|m| m.channel_id.0)
         .expect("the source holds its own row")
 }
@@ -346,9 +354,25 @@ async fn channel_of(source: &Source, member: &Member) -> u64 {
         .expect("the channel store is readable");
     members
         .iter()
-        .find(|m| m.replica_id.0 == member.replica_id)
+        .find(|m| m.replica_id.get() == member.replica_id)
         .map(|m| m.channel_id.0)
         .expect("the member has a row")
+}
+
+/// The decision to hand the vault and the group key to a confirmed member: a
+/// publish of nothing new.
+async fn release(source: &mut Source) {
+    let events = source
+        .protocol
+        .start(DeRecFlow::ProtectSecret {
+            secrets: Vec::new(),
+            description: None,
+            weights: Default::default(),
+            threshold: None,
+        })
+        .await
+        .expect("the source releases the vault");
+    source.events.extend(events);
 }
 
 /// Publish a secret and return the version the round carries.
@@ -437,10 +461,9 @@ async fn a_publish_after_the_joiners_handover_reaches_every_member() {
 /// source has read the joiner's first acknowledgement — what the app does when
 /// the user protects right after admitting a replica.
 ///
-/// The joiner drops its pairing channel's key the moment it hydrates, so the
-/// source must already address it on the group channel by then. SDK 0.0.7
-/// moves the joiner's row when it sends the handover, not when the
-/// acknowledgement lands.
+/// From SDK 0.1.0 the source keeps addressing the joiner on its pairing
+/// channel until the joiner answers on the group channel, and the joiner keeps
+/// that channel's key until then, so the publish reaches it either way.
 #[actix_rt::test]
 async fn a_publish_during_the_joiners_handover_reaches_every_member() {
     let state = serve().await;
@@ -477,13 +500,13 @@ async fn a_publish_during_the_joiners_handover_reaches_every_member() {
         "the joiner hydrated onto the group channel"
     );
     assert!(
-        !routes(&richard, second.pairing_channel).await,
-        "the joiner no longer holds its pairing channel"
+        routes(&richard, second.pairing_channel).await,
+        "the joiner still takes its pairing channel until the source reaches it on the group"
     );
     assert_eq!(
         channel_of(&source, &second).await,
-        group,
-        "the source already addresses the joiner on the group channel"
+        second.pairing_channel,
+        "the source addresses the joiner on its pairing channel until the joiner answers"
     );
 
     let version = protect(&mut source).await;

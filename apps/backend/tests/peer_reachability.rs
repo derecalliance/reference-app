@@ -107,6 +107,7 @@ async fn spawn_helper(state: &Node, base_url: &str) -> (Actor, Addr<ProvisionedA
     state
         .runtime
         .spawn(&helper, &settings)
+        .await
         .expect("the helper starts");
     let addr = provisioned(state, helper.id);
     (helper, addr)
@@ -158,7 +159,9 @@ async fn register_owner(state: &Node, transport_uri: impl Fn(Uuid) -> String) ->
         threshold: 2,
         replica_id: Some(rand::random()),
         http_client: state.http_client.clone(),
-        pool: state.pool.clone(),
+        stores: derec_backend::infrastructure::actors::protocol::ProtocolStores::Sql(
+            state.pool.clone(),
+        ),
         actor_id: id,
         local_delivery: None,
         replay_guard: Default::default(),
@@ -240,7 +243,12 @@ async fn recorded_uris(owner: &Owner, channel_id: ChannelId) -> Vec<String> {
     let ChannelRecord::Helper(helper) = record else {
         panic!("a helper pairing writes a helper record");
     };
-    helper.transports.into_iter().map(|t| t.uri).collect()
+    helper
+        .transports
+        .into_vec()
+        .into_iter()
+        .map(|t| t.uri)
+        .collect()
 }
 
 #[actix_rt::test]

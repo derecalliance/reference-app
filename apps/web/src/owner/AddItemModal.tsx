@@ -10,7 +10,7 @@ import { ProtectRoundProgress } from './ProtectRoundProgress'
 import { roundProgress } from './roundProgress'
 import { bagBytes, bagSizeProblem, formatBytes, MAX_BAG_SIZE_LABEL } from './secretLimits'
 import type { PairedParticipant, PublishedRound, ItemBag } from '../types'
-import type { PublishChoice, PublishContext } from '../secret/types'
+import type { PublishContext } from '../secret/types'
 import { PublishOptionsPanel } from './PublishOptionsPanel'
 import { usePublishOptions } from './usePublishOptions'
 
@@ -32,10 +32,10 @@ export function AddItemModal({
   /** Channels the library holds `Pending`, which a round sends nothing — see `publishTargets`. */
   pendingChannelIds: ReadonlySet<string>
   itemBag: ItemBag | null
-  /** What this publish starts from: defaults, committed versions, retention preview. */
+  /** What this publish starts from: the secret's threshold and weights. */
   publishContext: PublishContext
   onClose: () => void
-  onAddItem: (name: string, data: string, choice: PublishChoice) => Promise<PublishedRound | null>
+  onAddItem: (name: string, data: string) => Promise<PublishedRound | null>
 }) {
   // Exactly the participants the round will target: owner-role channels the
   // library does not hold `Pending` — see `publishTargets`. A helper whose
@@ -56,11 +56,11 @@ export function AddItemModal({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (!draft.name || !draft.data || sizeProblem || !options.choice) return
+    if (!draft.name || !draft.data || sizeProblem || !options.canPublish) return
 
     setStatus({ kind: 'sending' })
     try {
-      const round = await onAddItem(draft.name, draft.data, options.choice)
+      const round = await onAddItem(draft.name, draft.data)
       if (round === null) {
         setStatus({
           kind: 'error',
@@ -95,7 +95,7 @@ export function AddItemModal({
     : null
 
   const canSubmit =
-    draft.name.length > 0 && draft.data.length > 0 && sizeProblem === null && options.choice !== null
+    draft.name.length > 0 && draft.data.length > 0 && sizeProblem === null && options.canPublish
   const isBlocking = status.kind === 'sending' || (progress !== null && !progress.allResolved)
   const isFirstItem = !itemBag
 
@@ -166,12 +166,6 @@ export function AddItemModal({
           <PublishOptionsPanel
             helpers={options.helpers}
             policy={publishContext.policy}
-            committedVersions={publishContext.committedVersions}
-            openVersions={publishContext.openVersions}
-            preview={publishContext.preview}
-            draft={options.draft}
-            onChange={options.setDraft}
-            disabled={status.kind === 'sending'}
           />
 
           {status.kind === 'error' && (

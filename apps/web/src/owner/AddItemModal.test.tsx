@@ -12,12 +12,9 @@ import { AddItemModal } from './AddItemModal'
 import { ProtectRoundProgress } from './ProtectRoundProgress'
 import { roundProgress } from './roundProgress'
 
-/** A publish dialog's starting point: threshold 2, every helper at 1, keep the newest committed version. */
+/** A publish dialog's starting point: threshold 2, every helper at 1. */
 const PUBLISH_CONTEXT: PublishContext = {
-  policy: { defaultThreshold: 2, defaultWeights: {}, helperRetention: { mode: 'latestCommitted' }, proofCleanup: { mode: 'manual' } },
-  committedVersions: [],
-  openVersions: [],
-  preview: { kept: null, dropped: [] },
+  policy: { defaultThreshold: 2, defaultWeights: {}, proofCleanup: { mode: 'manual' } },
 }
 
 function participant(id: string, status?: 'pending' | 'confirmed'): PairedParticipant {

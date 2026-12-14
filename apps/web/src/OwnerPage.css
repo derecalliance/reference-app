@@ -3177,47 +3177,60 @@ fieldset.form-field {
 }
 
 
-/* ── Notifications tab ───────────────────────────────────────────────────────── */
+/* ── Activity tab ────────────────────────────────────────────────────────────── */
 
-.notification-filters {
+.activity-filters {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin-right: auto;
 }
 
-button.secondary.notification-filter--active {
+button.secondary.activity-filter--active {
   border-color: var(--text);
   color: var(--text);
   font-weight: 600;
 }
 
 /* The message wraps; the table's other columns stay on one line. */
-.versions-table td.notifications-table__message {
+.versions-table td.activity-table__message {
   white-space: normal;
   width: 100%;
 }
 
-.notifications-table__title {
+.activity-table__title {
   display: block;
   color: var(--text);
 }
 
-.notifications-table__detail {
+.activity-table__detail {
   display: block;
+  margin-top: 2px;
   font-size: 12px;
   color: var(--muted);
 }
 
-/* Unread rows: a bar in the gutter as well as bold text, so it is not colour alone. */
-.notification-row--unread {
+/* Unread alerts: a bar in the gutter as well as bold text, so it is not colour alone. */
+.activity-row--unread {
   box-shadow: inset 3px 0 0 var(--text);
 
-  .notifications-table__title {
+  .activity-table__title {
     font-weight: 600;
   }
 }
 
-.notification-severity {
+.activity-row--unread.activity-row--critical {
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+/* The row the header bell opened the tab on. */
+.activity-row--focused,
+.activity-row--focused:hover {
+  background: color-mix(in srgb, var(--accent, var(--text)) 10%, transparent);
+  outline: none;
+}
+
+.activity-status {
   font-size: 11px;
   font-weight: 600;
   padding: 2px 7px;
@@ -3225,14 +3238,57 @@ button.secondary.notification-filter--active {
   white-space: nowrap;
 }
 
-.notification-severity--critical {
+.activity-status--in_progress,
+.activity-status--done {
+  background: var(--code-bg);
+  color: var(--muted);
+}
+
+.activity-status--attention {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.activity-status--failed {
   background: var(--danger-bg);
   color: var(--danger);
 }
 
-.notification-severity--info {
-  background: var(--code-bg);
+.activity-parties {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.activity-party {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
   color: var(--muted);
+  white-space: nowrap;
+}
+
+.activity-party--ok {
+  border-color: transparent;
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.activity-party--refused,
+.activity-party--timeout {
+  border-color: transparent;
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.activity-party--failed {
+  border-color: transparent;
+  background: var(--danger-bg);
+  color: var(--danger);
 }
 
 /* Last automatic verification on the Items card. */
@@ -3252,4 +3308,32 @@ button.secondary.notification-filter--active {
   color: var(--danger);
   background: var(--danger-bg);
   border: 1px solid var(--danger);
+}
+
+/* Recognition message: whether the bag carries one (Items tab), and the
+   message itself on a recovered secret, shown before Recover. */
+.recognition-message-line {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 0.85rem;
+}
+
+.recognition-message-line--set {
+  color: var(--success);
+  background: var(--success-bg);
+}
+
+.recognition-message-line--missing {
+  color: var(--warning);
+  background: var(--warning-bg);
+}
+
+.recognition-message-quote {
+  margin: 4px 0 8px;
+  padding: 8px 12px;
+  border-left: 3px solid var(--border);
+  font-size: 1rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

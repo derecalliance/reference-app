@@ -107,6 +107,7 @@ async fn spawn_actor(state: &Arc<Node>, role: Role, name: &str) -> (Uuid, Addr<P
     state
         .runtime
         .spawn(&actor, &test_settings())
+        .await
         .expect("the actor starts");
 
     let addr = state
@@ -153,7 +154,9 @@ async fn register_owner(state: &Arc<Node>, name: &str) -> Owner {
         threshold: 2,
         replica_id: Some(rand::random()),
         http_client: state.http_client.clone(),
-        pool: state.pool.clone(),
+        stores: derec_backend::infrastructure::actors::protocol::ProtocolStores::Sql(
+            state.pool.clone(),
+        ),
         actor_id: actor.id,
         local_delivery: None,
         replay_guard: Default::default(),
@@ -474,6 +477,60 @@ async fn a_replica_mode_channels_fingerprint_is_served_by_its_owning_instance() 
             .expect("verification runs against the instance holding the channel"),
         "confirming a replica-mode channel must reach the instance that holds it"
     );
+}
+
+/// The app records a contact a helper mints, so a restart restores its route,
+/// and forgets it once its pairing completes, so a restart does not.
+#[actix_rt::test]
+async fn a_minted_contact_is_recorded_until_its_pairing_completes() {
+    let state = serve().await;
+    let (helper_id, helper) = spawn_helper(&state, "Alex").await;
+    let mut owner = register_owner(&state, "Alice").await;
+
+    let contact = helper
+        .send(CreateContactMsg {
+            contact_mode: derec_proto::ContactMode::InlineKeys,
+            nonce: None,
+            replica_for_owner_secret: None,
+            attempt: 0,
+        })
+        .await
+        .expect("the helper actor is alive")
+        .expect("the helper mints a contact");
+    let recorded = state
+        .protocol_index
+        .contacts(&helper_id, 0)
+        .await
+        .expect("reads");
+    assert_eq!(
+        recorded.iter().map(|c| c.channel_id).collect::<Vec<_>>(),
+        vec![contact.channel_id]
+    );
+
+    owner
+        .protocol
+        .start(DeRecFlow::Pairing {
+            kind: derec_proto::SenderKind::Owner,
+            contact,
+            peer_communication_info: HashMap::from([("name".to_owned(), "Alex".to_owned())]),
+        })
+        .await
+        .expect("the owner starts pairing");
+    await_helper_channel(&state, helper_id, &mut owner).await;
+
+    for _ in 0..POLL_ATTEMPTS {
+        if state
+            .protocol_index
+            .contacts(&helper_id, 0)
+            .await
+            .expect("reads")
+            .is_empty()
+        {
+            return;
+        }
+        actix_rt::time::sleep(POLL_INTERVAL).await;
+    }
+    panic!("the contact is still recorded after its pairing completed");
 }
 
 #[actix_rt::test]

@@ -46,7 +46,7 @@ The mode is what a helper **advertises**, not what it can dial: every hosted hel
 | Mode | The participant | Owners see |
 | --- | --- | --- |
 | **Lost shares** | answers as though its storage were wiped | Verify: *Rejected* (unknown share version). Recovery: refused. Discovery: nothing listed. |
-| **Corrupted shares** | hands out its shares with one byte flipped | Verify: *Proof invalid*, a critical notification. Recovery: its share is set aside as corrupted, and the secret still comes back from the others. |
+| **Corrupted shares** | hands out its shares with one byte flipped | Verify: *Proof invalid*, a critical alert. Recovery: its share is set aside as corrupted, and the secret still comes back from the others. |
 | **Refuses new shares** | refuses every share it is asked to store | Publish: *Rejected* for it; the round commits if the others meet the threshold. |
 | **Refuses verification** | rejects every challenge, still holding its shares | Verify: *Rejected*. Recovery still works. |
 
@@ -56,7 +56,7 @@ The failures go through the SDK's own answers, so they look exactly like a real 
 
 **Delete** asks first, then removes the helper from the node entirely: its actor, stored channels and shares, and registry entry. It cannot be undone, and since the pool is shared it disappears for every owner.
 
-Only a participant **no owner is paired with** can be deleted. While it holds a paired channel, as a helper or as a replica, **Delete** is disabled and the node refuses the request (`409 PARTICIPANT_PAIRED`): each owner unpairs it first, from their own secret's page. Deleting a paired participant would leave those owners a channel nothing answers, which the protocol could no longer tear down; unpairing runs the protocol's teardown, and the owner's republish to the remaining helpers.
+Only a participant **no owner is paired with** can be deleted. While it holds a paired channel, as a helper or as a replica, **Delete** is disabled and the node refuses the request (`409 PARTICIPANT_PAIRED`): each owner unpairs it first, from their own secret's page. Deleting a paired participant would leave those owners a channel nothing answers, which the protocol could no longer tear down; unpairing runs the protocol's teardown, and the protocol's republish to the remaining helpers.
 
 ## Linking channels on a helper
 

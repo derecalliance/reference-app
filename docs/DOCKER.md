@@ -30,7 +30,7 @@ transports over HTTP and gRPC. It is built for `linux/amd64` and
 docker run -d --name derec \
   -p 5000:5000 -p 50051:50051 \
   -v derec-data:/var/lib/derec \
-  ghcr.io/derecalliance/reference-app:0.0.11
+  ghcr.io/derecalliance/reference-app:1.0.0-alpha.5
 ```
 
 Open <http://localhost:5000>. The UI and the API share that origin; there is no
@@ -43,22 +43,24 @@ and tell the node about it (see [Ports](#ports)):
 docker run -d --name derec \
   -p 8080:5000 -p 50051:50051 -e DEREC_PUBLIC_PORT=8080 \
   -v derec-data:/var/lib/derec \
-  ghcr.io/derecalliance/reference-app:0.0.11
+  ghcr.io/derecalliance/reference-app:1.0.0-alpha.5
 ```
 
 ## Tags and versions
 
 | Tag | Meaning |
 | --- | --- |
-| `0.0.9` | A release. Never changes once published. |
-| `0.0.9-alpha.1`, `-beta.N`, `-rc.N` | A pre-release of that version. Never changes once published. |
+| `1.0.0` | A release. Never changes once published. |
+| `1.0.0-alpha.5`, `-beta.N`, `-rc.N` | A pre-release. Never changes once published. |
 | `latest` | The newest release. Pre-releases never move it. |
 
 The version is the version of the DeRec SDK the image is built against
 (`derec-library` in the backend, `@derec-alliance/web` in the UI). The SDK is
 compiled in, so a different SDK is a different image, never a setting.
-Pre-releases of one SDK version are numbered in order: `0.0.8-alpha.1`,
-`0.0.8-alpha.2`, …, `0.0.8-rc.1`, then `0.0.8`.
+Pre-releases of one SDK release are numbered in order (`0.0.11-alpha.1`,
+`0.0.11-alpha.2`, …, `0.0.11-rc.1`, then `0.0.11`); an image built against a
+pre-release SDK carries that SDK's own version, so `1.0.0-alpha.5` is built
+against SDK `1.0.0-alpha.5`.
 
 **Pin a version** for anything you want to reproduce. `latest` is for trying
 the app out.
@@ -68,7 +70,7 @@ Every image carries standard OCI labels (`org.opencontainers.image.version`,
 attestation and an SBOM:
 
 ```
-docker buildx imagetools inspect ghcr.io/derecalliance/reference-app:0.0.11
+docker buildx imagetools inspect ghcr.io/derecalliance/reference-app:1.0.0-alpha.5
 ```
 
 ## Ports
@@ -108,6 +110,13 @@ PostgreSQL. `/var/lib/derec` is a declared volume.
 | `-v derec-data:/var/lib/derec` (named volume) | yes | yes |
 | `DEREC_DATABASE_URL=postgres://…` | yes | yes, while the database lives |
 | `DEREC_DATABASE_URL=sqlite::memory:` | no | no |
+
+On PostgreSQL the DeRec protocol state of each hosted helper (channels, shares,
+keys, in-flight rounds) lives in a schema of its own, `derec_<actor id>`,
+managed by the SDK's `derec-postgres-sqlx` plugin, which the node migrates at
+startup and when a helper is created. A node that ran on PostgreSQL before this
+kept that state in its own tables in `public`; those tables are left in place
+but no longer read, and their state is not carried over.
 
 - **Use a named volume, not a bind mount.** SQLite locking over bind-mounted
   host directories is unreliable on macOS and Windows, and shows up as
@@ -306,7 +315,7 @@ services:
     restart: unless-stopped
 
   node:
-    image: ghcr.io/derecalliance/reference-app:0.0.11
+    image: ghcr.io/derecalliance/reference-app:1.0.0-alpha.5
     env_file:
       - path: .env
         required: false
@@ -354,7 +363,7 @@ not node settings.
 docker run -d --name derec -p 5000:5000 -p 50051:50051 \
   -v derec-data:/var/lib/derec \
   -e DEREC_BASE_URL=http://192.168.0.28 \
-  ghcr.io/derecalliance/reference-app:0.0.11
+  ghcr.io/derecalliance/reference-app:1.0.0-alpha.5
 ```
 
 Find the address with `ipconfig getifaddr en0` (macOS) or `hostname -I`

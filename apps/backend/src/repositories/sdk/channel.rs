@@ -59,7 +59,7 @@ fn key_of(record: &ChannelRecord) -> (&'static str, String, String) {
         ),
         ChannelRecord::Replica(m) => (
             KIND_REPLICA,
-            id_to_text(m.replica_id.0),
+            id_to_text(m.replica_id.get()),
             id_to_text(m.channel_id.0),
         ),
     }
@@ -70,7 +70,7 @@ fn key_of_query(query: &ChannelQuery) -> (&'static str, String) {
     match query {
         ChannelQuery::Helper { channel_id } => (KIND_HELPER, id_to_text(channel_id.0)),
         // Keyed by `replica_id` alone — `channel_id` is context, not key.
-        ChannelQuery::Replica { replica_id, .. } => (KIND_REPLICA, id_to_text(replica_id.0)),
+        ChannelQuery::Replica { replica_id, .. } => (KIND_REPLICA, id_to_text(replica_id.get())),
     }
 }
 
@@ -109,46 +109,64 @@ impl DeRecChannelStore for SqlChannelStore {
     }
 
     fn save(&mut self, secret_id: u64, record: ChannelRecord) -> ChannelStoreFuture<'_, ()> {
+        self.save_many(secret_id, vec![record])
+    }
+
+    fn save_many(
+        &mut self,
+        secret_id: u64,
+        records: Vec<ChannelRecord>,
+    ) -> ChannelStoreFuture<'_, ()> {
         let pool = self.pool.clone();
         let secret = id_to_text(secret_id);
-        let (kind, entity, channel) = key_of(&record);
         let actor = self.actor_id.clone();
 
         Box::pin(async move {
-            let json = serde_json::to_string(&record).map_err(backend)?;
+            if records.is_empty() {
+                return Ok(());
+            }
 
-            // Delete-then-insert rather than an upsert: it is the one shape
-            // both engines accept unmodified, and it matches the in-memory
-            // store's `HashMap::insert` — replace in place, never duplicate.
+            // One transaction for the whole list: the library writes several
+            // records at once only when they belong together (a restore, an
+            // epoch move), so a partial write is worse than none.
             let mut tx = crate::repositories::begin_write(&pool)
                 .await
                 .map_err(backend)?;
 
-            sqlx::query(
-                "DELETE FROM channels \
-                 WHERE secret_id = $1 AND kind = $2 AND entity_id = $3 AND actor_id = $4",
-            )
-            .bind(&secret)
-            .bind(kind)
-            .bind(&entity)
-            .bind(&actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+            for record in &records {
+                let (kind, entity, channel) = key_of(record);
+                let json = serde_json::to_string(record).map_err(backend)?;
 
-            sqlx::query(
-                "INSERT INTO channels (secret_id, kind, entity_id, channel_id, record, actor_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(&secret)
-            .bind(kind)
-            .bind(&entity)
-            .bind(&channel)
-            .bind(&json)
-            .bind(&actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+                // Delete-then-insert rather than an upsert: it is the one
+                // shape both engines accept unmodified, and it matches the
+                // in-memory store's `HashMap::insert` — replace in place,
+                // never duplicate.
+                sqlx::query(
+                    "DELETE FROM channels \
+                     WHERE secret_id = $1 AND kind = $2 AND entity_id = $3 AND actor_id = $4",
+                )
+                .bind(&secret)
+                .bind(kind)
+                .bind(&entity)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+
+                sqlx::query(
+                    "INSERT INTO channels (secret_id, kind, entity_id, channel_id, record, actor_id) \
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(&secret)
+                .bind(kind)
+                .bind(&entity)
+                .bind(&channel)
+                .bind(&json)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
 
             tx.commit().await.map_err(backend)?;
             Ok(())
@@ -177,6 +195,46 @@ impl DeRecChannelStore for SqlChannelStore {
             // The trait reports whether anything was removed, which the
             // protocol uses to distinguish a teardown from a no-op.
             Ok(result.rows_affected() > 0)
+        })
+    }
+
+    fn remove_many(
+        &mut self,
+        secret_id: u64,
+        queries: &[ChannelQuery],
+    ) -> ChannelStoreFuture<'_, ()> {
+        let pool = self.pool.clone();
+        let secret = id_to_text(secret_id);
+        let actor = self.actor_id.clone();
+        let keys: Vec<(&'static str, String)> = queries.iter().map(key_of_query).collect();
+
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(());
+            }
+
+            let mut tx = crate::repositories::begin_write(&pool)
+                .await
+                .map_err(backend)?;
+
+            // An entry that names no record deletes nothing, which is the
+            // contract: skipped, not an error.
+            for (kind, entity) in &keys {
+                sqlx::query(
+                    "DELETE FROM channels \
+                     WHERE secret_id = $1 AND kind = $2 AND entity_id = $3 AND actor_id = $4",
+                )
+                .bind(&secret)
+                .bind(*kind)
+                .bind(entity)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
+
+            tx.commit().await.map_err(backend)?;
+            Ok(())
         })
     }
 
@@ -261,7 +319,7 @@ impl DeRecChannelStore for SqlChannelStore {
             // `BTreeMap<u64>` precisely so a successor choice is reproducible
             // between runs. An unordered scan would reintroduce the variance
             // that was chosen away.
-            out.sort_by_key(|m| m.replica_id.0);
+            out.sort_by_key(|m| m.replica_id.get());
 
             out.retain(|m| filter.matches(&m.replica_id, m.status, &m.role));
             Ok(out)

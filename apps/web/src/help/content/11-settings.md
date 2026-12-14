@@ -2,7 +2,7 @@
 
 What the Settings section shows: the node's own configuration (read-only), and this browser's overrides of the node's helper pool defaults, field by field.
 
-These are browser- and node-wide. A secret's protocol settings (timeout, unpair acknowledgement, which incoming requests it answers on its own, authentication method) are not here: each secret holds its own, starting from the app's defaults, on its **Settings** tab. So are its publishing choices; its threshold and helper weights are on its **Channels** tab. See [Protecting secrets](04-protecting-secrets.md#the-settings-tab).
+These are browser- and node-wide. A secret's protocol settings (timeout, unpair acknowledgement, key rotation, which incoming requests it answers on its own, authentication method) are not here: each secret holds its own, starting from the app's defaults, on its **Settings** tab. So are its publishing choices; its threshold and helper weights are on its **Channels** tab. See [Protecting secrets](04-protecting-secrets.md#the-settings-tab).
 
 ## Two halves
 

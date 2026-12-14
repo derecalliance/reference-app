@@ -220,7 +220,7 @@ describe('recovery answers without a share', () => {
     const ctx = context()
     const next = foldEvent(
       recovering({ sharesReceived: 2 }),
-      { type: 'RecoverSecretFailed', channel_id: '3', version: 3, error: 'timeout' },
+      { type: 'RecoverSecretFailed', channel_id: '3', version: 3, reason: 'TimedOut', error: 'timed out' },
       ctx,
     )
 

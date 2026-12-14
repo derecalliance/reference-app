@@ -6,11 +6,13 @@
 #
 #   scripts/version.sh                     print the version
 #   scripts/version.sh check               verify every copy agrees and matches the SDK
-#   scripts/version.sh set 0.0.8-alpha.1   change it everywhere
+#   scripts/version.sh set 0.0.11-alpha.1   change it everywhere
 #
 # The version is declared once, in apps/backend/Cargo.toml (`version`), next to
 # the SDK it is built against. It is the SDK version, optionally followed by a
-# pre-release suffix: 0.0.8-alpha.1, 0.0.8-beta.2, 0.0.8-rc.1, then 0.0.8.
+# pre-release suffix: 0.0.11-alpha.1, 0.0.11-beta.2, 0.0.11-rc.1, then 0.0.11.
+# An SDK that is itself a pre-release (1.0.0-alpha.5) is matched exactly: the
+# app is then 1.0.0-alpha.5 too.
 # Every other copy — the web package, the API spec, the Dockerfile, the compose
 # files, the image tags in the docs and the CHANGELOG heading — follows it, and
 # `set` rewrites them all.
@@ -47,9 +49,11 @@ current_version() {
 }
 
 # The SDK versions the app pins, one per line as "<where>: <version>".
+# The crates are pinned exactly (`=1.0.0-alpha.5`); the `=` is not part of the
+# version.
 sdk_versions() {
-  sed -n 's/^derec-library = .*version = "\([^"]*\)".*/derec-library (Cargo.toml): \1/p' "$CARGO_TOML"
-  sed -n 's/^derec-proto = "\([^"]*\)"/derec-proto (Cargo.toml): \1/p' "$CARGO_TOML"
+  sed -n 's/^derec-library = .*version = "=\{0,1\}\([^"]*\)".*/derec-library (Cargo.toml): \1/p' "$CARGO_TOML"
+  sed -n 's/^derec-proto = "=\{0,1\}\([^"]*\)"/derec-proto (Cargo.toml): \1/p' "$CARGO_TOML"
   sed -n 's/.*"@derec-alliance\/web": "[\^~]\{0,1\}\([^"]*\)".*/@derec-alliance\/web (package.json): \1/p' "$PACKAGE_JSON"
 }
 
@@ -60,11 +64,18 @@ validate_format() {
 
 # The base must be the SDK's: the SDK is compiled into both halves, so a
 # different SDK is a different release, never a pre-release of this one.
+# The version is the SDK's: its base equals a release SDK's version, or the
+# whole version equals a pre-release SDK's.
 validate_base() {
   local base="${1%%-*}" line sdk problems=0
   while IFS= read -r line; do
     sdk="${line##*: }"
-    if [ "$sdk" != "$base" ]; then
+    if [[ "$sdk" == *-* ]]; then
+      if [ "$sdk" != "$1" ]; then
+        echo "  ${line%%: *} is the pre-release $sdk, so the version must be exactly $sdk" >&2
+        problems=1
+      fi
+    elif [ "$sdk" != "$base" ]; then
       echo "  ${line%%: *} is $sdk, but the version's base is $base" >&2
       problems=1
     fi
@@ -119,20 +130,20 @@ check() {
   if [ "$MISMATCHES" -gt 0 ]; then
     fail "$MISMATCHES cop$([ "$MISMATCHES" = 1 ] && echo y || echo ies) disagree with $v in $CARGO_TOML; update them to $v by hand (set only moves a version that is already consistent)"
   fi
-  echo "version $v: consistent, built against SDK ${v%%-*}"
+  echo "version $v: consistent, built against SDK $(sdk_versions | head -1 | sed 's/.*: //')"
 }
 
 # ── set ─────────────────────────────────────────────────────────────────────
 
 # Replace in place, literally: the old version is data, not a pattern. The
-# lookahead keeps `:0.0.8` from matching the start of `:0.0.8-alpha.1`.
+# lookahead keeps `:0.0.11` from matching the start of `:0.0.11-alpha.1`.
 replace() {
   local file="$1" from="$2" to="$3"
   FROM="$from" TO="$to" perl -0pi -e 's/\Q$ENV{FROM}\E(?![0-9A-Za-z.-])/$ENV{TO}/g' "$file"
 }
 
 # Replace the first line that is exactly `from`. For the version fields, whose
-# text (`version = "0.0.8"`) can also appear inside a dependency's entry.
+# text (`version = "0.0.11"`) can also appear inside a dependency's entry.
 replace_line() {
   local file="$1" from="$2" to="$3"
   FROM="$from" TO="$to" perl -0pi -e 's/^\Q$ENV{FROM}\E$/$ENV{TO}/m' "$file"

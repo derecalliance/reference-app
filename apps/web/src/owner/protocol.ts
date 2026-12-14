@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 DeRec Alliance. All rights reserved.
 
-import { DeRecProtocol, DeRecProtocolBuilder, type DeRecEvent } from '@derec-alliance/web'
+import { DeRecProtocol, DeRecProtocolBuilder, type DeRecEvent, type KeyRotation } from '@derec-alliance/web'
 
 import { relayMessage, sendMessage } from '../derecApi'
 import { ChannelUpdateClock } from '../secret/channelUpdates'
@@ -13,7 +13,6 @@ import {
   makeStateStore,
   makeTransport,
   makeUserSecretStore,
-  type KeepVersionSource,
 } from '../stores'
 
 // ── Protocol instance registry ───────────────────────────────────────────────
@@ -58,7 +57,7 @@ export const PROTECT_ROUND_BACKSTOP_MS = 2 * SHARING_ROUND_SECS * 1000 + 2 * TIC
  * How long a recovery waits on a helper that has not answered its share
  * request (SDK 0.0.11). The library decides only once every helper asked has
  * answered or this has passed, reporting each silent one as
- * `RecoverSecretFailed` with error `"timeout"`. Its default is five minutes;
+ * `RecoverSecretFailed` with `reason: "TimedOut"`. Its default is five minutes;
  * this app matches the publishing round's budget instead, for the same reason
  * — a Recovering… row that sits for five minutes on one offline helper looks
  * hung. It also bounds a replica version check.
@@ -125,14 +124,10 @@ interface BuildProtocolOptions {
   ownTransportUri: string
   communicationInfo: Record<string, string>
   threshold: number
-  /**
-   * Which earlier version helpers keep after each round — the owner's
-   * `keepVersion`. Required, so no instance that can act as an owner is built
-   * without a retention policy. See `secret/keepVersion.ts`.
-   */
-  keepVersion: KeepVersionSource
   timeoutSecs: number
   unpairAck: 'required' | 'not_required'
+  /** Shared-key rotation — see `SecretConfig.keyRotation`. Defaults to `off`. */
+  keyRotation?: KeyRotation
   replicaId: bigint
   /**
    * The owner actor this instance acts for — the secret's local id — sent with
@@ -160,7 +155,7 @@ interface BuildProtocolOptions {
 
 export function buildProtocolInstance(opts: BuildProtocolOptions): ProtocolInstance {
   const channelStore = makeChannelStore(opts.namespace)
-  const shareStore = makeShareStore(opts.namespace, { keepVersion: opts.keepVersion })
+  const shareStore = makeShareStore(opts.namespace)
   const replayGuard = new ReplayGuard(opts.namespace, opts.timeoutSecs)
 
   const builder = new DeRecProtocolBuilder(BigInt(opts.secretId))
@@ -209,6 +204,10 @@ export function buildProtocolInstance(opts: BuildProtocolOptions): ProtocolInsta
     })
     .withCommunicationInfo(opts.communicationInfo)
     .withUnpairAck(opts.unpairAck)
+    // The defaults kept on purpose: a completed helper pairing publishes, and
+    // sends no Discovery (`withSharingAfterPairing(true)`,
+    // `withDiscoveryAfterPairing(false)`).
+    .withKeyRotation(opts.keyRotation ?? 'off')
     .withReplicaId(opts.replicaId)
     .withAutoReplyTo(opts.autoReplyTo ?? false)
 

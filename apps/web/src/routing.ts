@@ -16,11 +16,14 @@
 export type Route =
   | { kind: 'list' }
   | { kind: 'new'; flow: 'setup' | 'claim' }
-  /** `tab` opens one of the secret page's tabs — what the notification bell links to. */
-  | { kind: 'secret'; id: string; tab?: SecretRouteTab }
+  /**
+   * `tab` opens one of the secret page's tabs, and `activityId` one row of its
+   * Activity tab — what the header bell links to.
+   */
+  | { kind: 'secret'; id: string; tab?: SecretRouteTab; activityId?: string }
 
 /** The secret page tabs a route can open. */
-export type SecretRouteTab = 'notifications'
+export type SecretRouteTab = 'activity'
 
 const LIST: Route = { kind: 'list' }
 
@@ -40,12 +43,19 @@ export function parseHash(hash: string): Route {
     if (parts.length === 2 && parts[1] === 'claim') return { kind: 'new', flow: 'claim' }
     return LIST
   }
-  // `#/vault/…` is the same page under its name before the rename, kept so
-  // links and bookmarks from then still open it.
-  if ((parts[0] === 'secret' || parts[0] === 'vault') && parts[1] !== '' && (parts.length === 2 || (parts.length === 3 && parts[2] === 'notifications'))) {
+  // `#/vault/…` is the same page under its name before the rename, and
+  // `…/notifications` the Activity tab under its own, kept so links and
+  // bookmarks from then still open them.
+  if ((parts[0] === 'secret' || parts[0] === 'vault') && parts[1] !== '') {
     try {
       const id = decodeURIComponent(parts[1])
-      return parts.length === 3 ? { kind: 'secret', id, tab: 'notifications' } : { kind: 'secret', id }
+      if (parts.length === 2) return { kind: 'secret', id }
+      if (parts.length === 3 && (parts[2] === 'activity' || parts[2] === 'notifications')) {
+        return { kind: 'secret', id, tab: 'activity' }
+      }
+      if (parts.length === 4 && parts[2] === 'activity' && parts[3] !== '') {
+        return { kind: 'secret', id, tab: 'activity', activityId: decodeURIComponent(parts[3]) }
+      }
     } catch {
       return LIST
     }
@@ -61,7 +71,11 @@ export function formatRoute(route: Route): string {
     case 'new':
       return route.flow === 'claim' ? '#/new/claim' : '#/new'
     case 'secret':
-      return `#/secret/${encodeURIComponent(route.id)}${route.tab ? `/${route.tab}` : ''}`
+      return (
+        `#/secret/${encodeURIComponent(route.id)}` +
+        (route.tab ? `/${route.tab}` : '') +
+        (route.tab && route.activityId ? `/${encodeURIComponent(route.activityId)}` : '')
+      )
   }
 }
 

@@ -3,7 +3,6 @@
 
 import { secretNamespace } from '../../secretStorage'
 import { apiGetActors, type BEActorWithStatus } from '../../api'
-import { toBytes } from '../../bytes'
 import { isReplicaChannel } from '../../ownerPairing'
 import { buildProtocolInstance, type ProtocolInstance } from '../../owner/protocol'
 import { withGroupThreshold } from '../../owner/publishPolicy'
@@ -22,7 +21,7 @@ import {
   type ReplicaAdoptionOutcome,
 } from '../../replicaFlows'
 import { getOrCreateReplicaId } from '../../replicaIdentity'
-import { clearNamespace } from '../../stores'
+import { rebindPartition } from '../../stores'
 import type { ItemBag } from '../../types'
 import type { AdoptionContext } from './context'
 
@@ -32,10 +31,9 @@ import type { AdoptionContext } from './context'
  * Destructive, and only ever run on an explicit confirmation. The sequence
  * itself lives in `adoptReplicaSecret`; this is the wiring and the commit.
  *
- * Failures are deliberately **not** recovered from. The namespace is erased
- * before `adoptReplicaSecret` can reject, so this secret is blocked — persisted,
- * so a reload stays blocked — and the rejection is re-thrown unchanged: the
- * caller has to see the library's own words.
+ * Failures are deliberately **not** recovered from. Once the re-bind has
+ * started this device's own secret is gone, so a rejection blocks this secret
+ * — persisted, so a reload stays blocked — and is re-thrown unchanged.
  */
 export async function adoptMirroredSecret(
   adoption: PendingReplicaAdoption,
@@ -53,46 +51,23 @@ export async function adoptMirroredSecret(
       adoptReplicaSecret({
         adoption,
         namespace: secretNamespace(current.id),
+        ownSecretId: current.secretId,
         config: {
           ownTransportUri: current.transport.uri,
           communicationInfo: { name: current.name },
           threshold: current.minParticipants,
-          keepVersion: ctx.keepVersion,
           timeoutSecs: config.protocolTimeoutSecs,
           unpairAck: config.unpairAck,
+          keyRotation: config.keyRotation,
         },
         deps: {
-          clearNamespace,
+          rebindPartition,
           clearReplicaBookkeeping: () => clearReplicaState(current.id),
           getReplicaId: () => getOrCreateReplicaId(current.id),
-          // Written through the app's own store: the library has no API to hand
-          // tracking shares back — `restore` deliberately writes none. The
-          // payload names a channel per share, so each lands where verification
-          // later looks for it.
-          saveTrackingShares: async (shares, secretId, version) => {
-            const store = built.instance?.shareStore
-            if (!store) return
-            for (const share of shares) {
-              await store.save(secretId, share.channel_id, {
-                secretId,
-                version,
-                bytes: toBytes(share.committed_share),
-              })
-            }
-          },
           buildInstance: params => {
             const instance = buildProtocolInstance({ ...params, relayActorId: current.id })
             built.instance = instance
             return instance
-          },
-          // Folded for console output only: the commit below replaces
-          // participants and bag wholesale from the adopted snapshot.
-          onEvent: event => {
-            try {
-              ctx.fold(ctx.getSecret(), event)
-            } catch (err) {
-              ctx.notify.error(`Failed to handle a ${event.type} event from adoption`, err)
-            }
           },
         },
       }),
@@ -209,7 +184,7 @@ export async function adoptMirroredSecret(
       replicaId: outcome.replicaId.toString(),
       fromReplicaId: adoption.fromReplicaId,
       channelId: adoption.channelId,
-      teardownEvents: outcome.events.map(e => e.type),
+      previousSecretId: current.secretId,
     },
   })
 }

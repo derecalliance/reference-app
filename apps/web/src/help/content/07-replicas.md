@@ -23,9 +23,9 @@ Picking *Replica destination* asks first, in **Pair as replica destination?**: *
 
 After the handshake the replica channel is `Pending` and carries nothing. Each side derives the same `XXXX-XXXX-XXXX-XXXX` code, and a dialog, **Confirm "…"**, opens on its own whichever tab is showing.
 
-**On the source**, compare the code with the other screen and click **Codes match**, or **Doesn't match**. Confirming publishes the secret to the replica at once. A hosted helper confirms its own side automatically.
+**On the source**, compare the code with the other screen and click **Codes match**, or **Doesn't match**. Confirming publishes the secret to the replica at once: from SDK 0.1.0 the protocol leaves that release to the app, which sends it as soon as you confirm — an empty publish, carrying the group key, when the secret holds no items yet. A hosted helper confirms its own side automatically.
 
-**On the destination**, confirming is also the decision to **adopt** the source's secret (SDK 0.0.7). So the dialog asks that question **before** it confirms:
+**On the destination**, confirming is also the decision to **adopt** the source's secret. So the dialog asks that question **before** it confirms:
 
 1. **Codes match** moves to a second step: *Confirming adopts …'s secret*.
 2. **Adopt and confirm** confirms the fingerprint. From then on the source's secret is installed here as soon as it arrives, without asking again: every item, helper channel and share this secret holds on this device is replaced. Other secrets in the browser are untouched.
@@ -78,16 +78,16 @@ To resolve it:
 | **Forget** | Removes the row from **this device's list only**. The peer is not told and the protocol keeps mirroring to it. Use it for a row the protocol will not act on, such as a failed pairing. |
 | **Remove from group** | The protocol's eviction, by replica id. Offered once the peer has announced its id. |
 
-**Any member may remove any other, the source included**, with no role check; that is how a lost or stolen device is taken out of a group. The app always asks first. The removal is announced and the roster without the member is published at once, as a new version of the current items. A secret that holds no items yet has no roster to publish: the removal is only announced, and completes with the first publish. Like any publish it waits until no round is open.
+**Any member may remove any other, the source included**, with no role check; that is how a lost or stolen device is taken out of a group. The app always asks first. The member is dropped and the roster without it is published in the same step (SDK 0.1.0), even from a secret that holds no items yet. Like any publish it waits until no round is open.
 
 Removing the **source** promotes the first remaining member in this device's replica list to source, possibly this device.
 
 ## Threshold, weights and versions across the group
 
-The threshold and each helper's weight travel with every mirrored version. A member that receives a version (or adopts the secret) publishes next with the same threshold and weights, which its Channels tab then shows. The choices on the **Settings** tab (protocol settings, which versions helpers keep, cleanup of verification copies, periodic verification) are each device's own: a replica keeps its own settings.
+The threshold and each helper's weight travel with every mirrored version. A member that receives a version (or adopts the secret) publishes next with the same threshold and weights, which its Channels tab then shows. The choices on the **Settings** tab (protocol settings, cleanup of verification copies, periodic verification) are each device's own: a replica keeps its own settings.
 
 Verification copies are pruned only on the member that publishes. A member that receives a version keeps the copies it is sent; in a browser, the **Verification Copies** tab (or automatic cleanup) deletes old ones there too. A replica hosted by the node (a provisioned helper acting as a replica) has no such control and keeps every version's copies.
 
 ## What the removed device sees
 
-The removed member is not asked and gets no warning. When it sees a roster without itself, the protocol on that device erases its whole copy of the secret: items, helper channels and shares. The app then shows *This secret was removed from its replica group by another member…* and the secret holds nothing. The secret survives on the remaining members and the helpers. To come back, the device must be paired and mirrored again.
+The removed member is not asked and gets no warning, and receives nothing from then on. When the removal notice reaches it, the protocol on that device erases its whole copy of the secret: items, helper channels and shares. The app then shows *This secret was removed from its replica group by another member…* and the secret holds nothing. The secret survives on the remaining members and the helpers. To come back, the device must be paired and mirrored again.

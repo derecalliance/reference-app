@@ -28,7 +28,6 @@ function policy(defaultThreshold: number, percent?: number): PublishPolicy {
     ...(percent === undefined ? {} : { thresholdMode: 'percent' as const, thresholdPercent: percent }),
     defaultThreshold,
     defaultWeights: {},
-    helperRetention: { mode: 'latestCommitted' },
     proofCleanup: { mode: 'manual' },
   }
 }

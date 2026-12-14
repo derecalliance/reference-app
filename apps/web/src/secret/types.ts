@@ -126,34 +126,9 @@ export type UnpairDispatch =
   /** Nothing reached the peer; `reason` says why, in words to show. */
   | { dispatched: false; reason: string }
 
-/**
- * What the owner chose in a publish dialog (Add Item, Remove Item,
- * Republish).
- */
-export interface PublishChoice {
-  /**
-   * The earlier version helpers keep, chosen by the owner ("choose at each
-   * publish"; `0` keeps none); `null` keeps the newest committed version.
-   * The threshold and weights are the secret's, set on the Channels tab.
-   */
-  keep: number | null
-}
-
 /** What a publish dialog starts from — see `SecretRuntime.publishContext`. */
 export interface PublishContext {
   policy: PublishPolicy
-  /** Committed versions, newest first. */
-  committedVersions: number[]
-  /**
-   * Versions still being published, newest first. Helpers that store the new
-   * version drop them, unless one is the version kept.
-   */
-  openVersions: number[]
-  /**
-   * What "keep the newest committed version" keeps and drops; `null` in
-   * "choose at each publish" mode.
-   */
-  preview: { kept: number | null; dropped: number[] } | null
 }
 
 /** What the Verification Copies tab shows — see `SecretRuntime.cleanupContext`. */
@@ -164,12 +139,6 @@ export interface CleanupContext {
   floor: CleanupFloor | null
   /** The secret's criterion, resolved — what "Select by rule" selects by. */
   criterion: CleanupCriterion
-  /**
-   * The earlier version helpers keep beside the latest one, under the latest
-   * round's `keepVersion`; `0` when they keep none, `null` when that is not
-   * known (the owner chose at a publish this session did not see).
-   */
-  helperKeep: number | null
   /** How many helper channels this secret has: the most copies a version can have. */
   helperChannels: number
 }

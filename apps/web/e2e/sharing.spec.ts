@@ -46,9 +46,9 @@ test.describe('secret lifecycle', () => {
   })
 
   /**
-   * The secret decides which earlier version helpers keep (SDK 0.0.10
-   * `keepVersion`): the newest committed one, beside the one being sent. So
-   * the third round tells every helper to drop the first — and the library
+   * The library decides which earlier version helpers keep (`keepVersion`):
+   * the newest one whose round did not fall short of its threshold, beside the
+   * one being sent. So the third round tells every helper to drop the first — and the library
    * deletes this device's verification copies of it too, so no challenge for
    * it goes out. The view says why at once, rather than waiting on answers
    * that are not coming or blaming a restore that never happened.

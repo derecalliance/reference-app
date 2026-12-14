@@ -258,6 +258,52 @@ test('a destination that confirms first shows it is syncing until the copy lands
 })
 
 /**
+ * Adopting keeps the destination in the group: the source's next publish
+ * reaches it. SDK 1.0's `restore` writes no replica group, so adoption no
+ * longer wipes and restores — it keeps the copy the library already installed
+ * and moves it to the adopted secret (`rebindPartition`).
+ */
+test('an adopted destination keeps receiving the source\'s publishes', async ({ browser }) => {
+  test.setTimeout(300_000)
+  // The source needs helpers to publish to.
+  const sourceContext = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] })
+  const source = { context: sourceContext, page: await sourceContext.newPage() }
+  await setUpOwner(source.page, { name: 'MirrorSource', participants: 2, prePaired: 2, minParticipants: 2 })
+  const destination = await newDevice(browser, 'MirrorDestination')
+
+  try {
+    await pairAsReplica(source.page, await contactPayload(destination.page), 'Replica source')
+    await destination.page
+      .getByRole('button', { name: /^Accept( and become the replica)?$/ })
+      .click({ timeout: 60_000 })
+    await confirmCodes(source.page, 'MirrorDestination', false)
+    await fingerprintDialog(source.page, 'MirrorDestination').getByRole('button', { name: 'Done' }).click()
+    await confirmCodes(destination.page, 'MirrorSource', true)
+    await fingerprintDialog(destination.page, 'MirrorSource').getByRole('button', { name: 'Done' }).click()
+    await openConsole(destination.page)
+    await expect(destination.page.getByText(ADOPTED).first()).toBeVisible({ timeout: 60_000 })
+
+    // The pairing dialog on the source may still be open behind the code check.
+    const pairModal = source.page.locator('.modal-overlay[aria-labelledby="pair-modal-title"]')
+    if (await pairModal.count()) await source.page.keyboard.press('Escape')
+    await protectSecret(source.page, 'AfterAdoption', 'second')
+
+    await expect
+      .poll(
+        async () => {
+          await openTab(destination.page, 'Items')
+          return destination.page.locator('.tab-panel').innerText()
+        },
+        { timeout: 120_000 },
+      )
+      .toContain('AfterAdoption')
+  } finally {
+    await source.context.close()
+    await destination.context.close()
+  }
+})
+
+/**
  * Declining to adopt is declining to confirm. The destination is asked before
  * anything is confirmed, and a "no" leaves its channel `Pending`: the source's
  * mirror keeps being dropped and nothing on this device changes.

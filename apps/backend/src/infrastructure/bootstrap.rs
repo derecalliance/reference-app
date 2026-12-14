@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use super::actors::inboxes::ActorInboxes;
+use super::actors::protocol::ProtocolStoreBackend;
 use super::actors::provisioned::ActorDependencies;
 use super::actors::runtime::ActorRuntime;
 use super::addresses::NodeAddresses;
@@ -28,13 +29,13 @@ use crate::repositories::helper_faults::{HelperFaultRepository, SqlHelperFaultRe
 use crate::repositories::mailbox_polls::{InMemoryMailboxPolls, MailboxPollRepository};
 use crate::repositories::mailboxes::{MailboxRepository, SqlMailboxRepository};
 use crate::repositories::participant_data::{
-    ParticipantDataRepository, SqlParticipantDataRepository,
+    ParticipantDataRepository, PostgresParticipantDataRepository, SqlParticipantDataRepository,
 };
+use crate::repositories::protocol_index::{ProtocolIndexRepository, SqlProtocolIndexRepository};
 use crate::repositories::protocol_records::{
-    ProtocolRecordRepository, SqlProtocolRecordRepository,
+    ActorStoreAccess, ProtocolRecordRepository, StoreProtocolRecordRepository,
 };
 use crate::repositories::seen_messages::{SeenMessageRepository, SqlSeenMessageRepository};
-use crate::repositories::sharing_rounds::{SharingRoundRepository, SqlSharingRoundRepository};
 use crate::services::actors::ActorServiceImpl;
 use crate::services::configuration::ConfigurationServiceImpl;
 use crate::services::delivery::{DeliveryServiceImpl, LocalDelivery};
@@ -51,8 +52,12 @@ pub struct Node {
     /// The services, for the HTTP router.
     pub state: AppState,
     pub config: Arc<NodeConfig>,
-    /// The database every repository and every actor's stores read and write.
+    /// The database every repository reads and writes, and on a SQLite node
+    /// every actor's protocol stores too.
     pub pool: sqlx::AnyPool,
+    /// Where every actor's protocol instances keep their state: the app's own
+    /// stores over `pool`, or `derec-postgres-sqlx` on a Postgres node.
+    pub protocol_stores: ProtocolStoreBackend,
     pub http_client: reqwest::Client,
 
     // ── Repositories ────────────────────────────────────────────────────────
@@ -61,7 +66,9 @@ pub struct Node {
     pub disabled_helpers: Arc<dyn DisabledHelperRepository>,
     pub browser_contacts: Arc<dyn BrowserContactRepository>,
     pub protocol_records: Arc<dyn ProtocolRecordRepository>,
-    pub sharing_rounds: Arc<dyn SharingRoundRepository>,
+    /// The instances each actor runs and the contacts it minted, as the app
+    /// recorded them.
+    pub protocol_index: Arc<dyn ProtocolIndexRepository>,
     /// Helper-side channel ids per actor, derived from the channel stores.
     pub helper_channels: Arc<dyn HelperChannelIndex>,
     pub mailbox_polls: Arc<dyn MailboxPollRepository>,
@@ -84,12 +91,26 @@ pub struct Node {
 }
 
 impl Node {
-    /// Assemble a node over `pool`, spawning actors onto `arbiter`.
+    /// Assemble a node over `pool`, spawning actors onto `arbiter`, with the
+    /// protocol stores in `pool` too.
     pub fn new(
         config: NodeConfig,
         http_client: reqwest::Client,
         arbiter: actix_rt::ArbiterHandle,
         pool: sqlx::AnyPool,
+    ) -> Self {
+        let protocol_stores = ProtocolStoreBackend::Sql(pool.clone());
+        Self::with_protocol_stores(config, http_client, arbiter, pool, protocol_stores)
+    }
+
+    /// Assemble a node over `pool`, keeping every actor's protocol state in
+    /// `protocol_stores`.
+    pub fn with_protocol_stores(
+        config: NodeConfig,
+        http_client: reqwest::Client,
+        arbiter: actix_rt::ArbiterHandle,
+        pool: sqlx::AnyPool,
+        protocol_stores: ProtocolStoreBackend,
     ) -> Self {
         let config = Arc::new(config);
 
@@ -103,12 +124,25 @@ impl Node {
             Arc::new(SqlHelperFaultRepository::new(pool.clone()));
         let browser_contacts: Arc<dyn BrowserContactRepository> =
             Arc::new(SqlBrowserContactRepository::new(pool.clone()));
-        let participant_data: Arc<dyn ParticipantDataRepository> =
-            Arc::new(SqlParticipantDataRepository::new(pool.clone()));
-        let protocol_records: Arc<dyn ProtocolRecordRepository> =
-            Arc::new(SqlProtocolRecordRepository::new(pool.clone()));
-        let sharing_rounds: Arc<dyn SharingRoundRepository> =
-            Arc::new(SqlSharingRoundRepository::new(pool.clone()));
+        let protocol_index: Arc<dyn ProtocolIndexRepository> =
+            Arc::new(SqlProtocolIndexRepository::new(pool.clone()));
+        let (participant_data, store_access): (Arc<dyn ParticipantDataRepository>, _) =
+            match &protocol_stores {
+                ProtocolStoreBackend::Sql(stores_pool) => (
+                    Arc::new(SqlParticipantDataRepository::new(pool.clone())),
+                    ActorStoreAccess::Sql(stores_pool.clone()),
+                ),
+                ProtocolStoreBackend::Postgres { stores: pg, .. } => (
+                    Arc::new(PostgresParticipantDataRepository::new(
+                        pool.clone(),
+                        Arc::clone(pg),
+                    )),
+                    ActorStoreAccess::Postgres(Arc::clone(pg)),
+                ),
+            };
+        let protocol_records: Arc<dyn ProtocolRecordRepository> = Arc::new(
+            StoreProtocolRecordRepository::new(Arc::clone(&protocol_index), store_access),
+        );
         let seen_messages: Arc<dyn SeenMessageRepository> =
             Arc::new(SqlSeenMessageRepository::new(pool.clone()));
         let helper_channels: Arc<dyn HelperChannelIndex> =
@@ -145,10 +179,10 @@ impl Node {
             ActorDependencies {
                 channel_router: Arc::clone(&channel_router),
                 helper_channels: Arc::clone(&helper_channels),
-                sharing_rounds: Arc::clone(&sharing_rounds),
+                protocol_index: Arc::clone(&protocol_index),
                 seen_messages,
             },
-            pool.clone(),
+            protocol_stores.clone(),
             http_client.clone(),
             delivery.clone(),
         ));
@@ -204,13 +238,14 @@ impl Node {
             state,
             config,
             pool,
+            protocol_stores,
             http_client,
             actors,
             mailboxes,
             disabled_helpers,
             browser_contacts,
             protocol_records,
-            sharing_rounds,
+            protocol_index,
             helper_channels,
             mailbox_polls,
             runtime,

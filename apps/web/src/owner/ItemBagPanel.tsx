@@ -9,6 +9,7 @@ import { useState } from 'react'
 import { EyeIcon, EyeOffIcon, TrashIcon } from './icons'
 import { verifyBlockedReason, type VerifyDispatch } from './verification'
 import { recoverability } from './recoverability'
+import { recognitionMessageOf } from './recognitionMessage'
 import type { AutoVerificationResult, BagVersion, PairedParticipant, PendingProtectRound, ItemBag, Item } from '../types'
 import { shareFailureLabel } from './shareFailure'
 
@@ -235,6 +236,7 @@ export function ItemBagPanel({
   onVerify,
   onVerifyClose,
   onAddItem,
+  onSetRecognitionMessage,
   onRemoveItem,
   onRemoveVersion,
   lastAutoVerification,
@@ -251,6 +253,8 @@ export function ItemBagPanel({
   onVerify: (version: number) => Promise<VerifyDispatch>
   onVerifyClose?: () => void
   onAddItem: () => void
+  /** Open the dialog that sets or changes the recognition message. */
+  onSetRecognitionMessage: () => void
   onRemoveItem: (item: Item) => void
   /** Remove an earlier version and its verification copies from this device. */
   onRemoveVersion: (version: number) => Promise<void>
@@ -281,16 +285,30 @@ export function ItemBagPanel({
       <div className="tab-empty-state">
         <PendingRoundsNotice rounds={pendingRounds} participants={participants} />
         <p>No items protected yet. Add an item to create the bag and distribute it to all paired participants.</p>
-        <button
-          type="button"
-          className="primary"
-          onClick={onAddItem}
-          disabled={publishDisabledReason !== null}
-          title={publishDisabledReason ?? undefined}
-          style={{ marginTop: '1rem' }}
-        >
-          Add Item
-        </button>
+        <p className="empty-hint">
+          Start with a recognition message: a line you write to yourself, shown to you after a recovery so
+          you can tell your real secret from a fake.
+        </p>
+        <div className="card-actions" style={{ justifyContent: 'center', marginTop: '1rem' }}>
+          <button
+            type="button"
+            className="secondary"
+            onClick={onSetRecognitionMessage}
+            disabled={publishDisabledReason !== null}
+            title={publishDisabledReason ?? undefined}
+          >
+            Set Recognition Message…
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={onAddItem}
+            disabled={publishDisabledReason !== null}
+            title={publishDisabledReason ?? undefined}
+          >
+            Add Item
+          </button>
+        </div>
       </div>
     )
   }
@@ -310,6 +328,11 @@ export function ItemBagPanel({
 
         <PendingRoundsNotice rounds={pendingRounds} participants={participants} />
         {lastAutoVerification && <LastAutoVerificationLine result={lastAutoVerification} />}
+        <RecognitionMessageLine
+          items={bag.currentVersion.items}
+          onSet={onSetRecognitionMessage}
+          disabledReason={publishDisabledReason}
+        />
 
         <BagVersionDetails
           version={bag.currentVersion}
@@ -383,6 +406,50 @@ export function ItemBagPanel({
           onVerify={onVerify}
         />
       )}
+    </div>
+  )
+}
+
+/**
+ * Whether the current version carries a recognition message, with the action
+ * to set or change it. Missing, it reads as a warning: without it a forged
+ * secret recovered from colluding helpers is hard to tell from the real one.
+ */
+function RecognitionMessageLine({
+  items,
+  onSet,
+  disabledReason,
+}: {
+  items: readonly Item[]
+  onSet: () => void
+  /** Why publishing is unavailable right now; `null` when it is available. */
+  disabledReason: string | null
+}) {
+  const isSet = recognitionMessageOf(items) !== undefined
+  return (
+    <div className="card-body">
+      <p className={`recognition-message-line recognition-message-line--${isSet ? 'set' : 'missing'}`} role="status">
+        {isSet ? (
+          <>
+            <strong>Recognition message set.</strong> It is shown to you after a recovery, so you can tell
+            this secret from a fake.
+          </>
+        ) : (
+          <>
+            <strong>No recognition message.</strong> Set one so that, after a recovery, you can tell this
+            secret from a fake made by helpers working together.
+          </>
+        )}{' '}
+        <button
+          type="button"
+          className="secondary small"
+          onClick={onSet}
+          disabled={disabledReason !== null}
+          title={disabledReason ?? undefined}
+        >
+          {isSet ? 'Change…' : 'Set…'}
+        </button>
+      </p>
     </div>
   )
 }

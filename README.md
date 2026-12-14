@@ -26,7 +26,7 @@ Without cloning anything, the published image runs on its own:
 
 ```
 docker run -d --name derec -p 5000:5000 -p 50051:50051 \
-  -v derec-data:/var/lib/derec ghcr.io/derecalliance/reference-app:0.0.11
+  -v derec-data:/var/lib/derec ghcr.io/derecalliance/reference-app:1.0.0-alpha.5
 ```
 
 ### Run it in Docker
@@ -41,7 +41,7 @@ checkout instead, which takes several minutes the first time.
 
 | | |
 | --- | --- |
-| `./start.sh --postgres` | PostgreSQL instead of SQLite |
+| `./start.sh --postgres` | PostgreSQL instead of SQLite (protocol state through the SDK's `derec-postgres-sqlx`, migrated at startup) |
 | `./start.sh --lan` | also reachable from phones and other machines on your network |
 | `./start.sh --fresh` | erase all stored data first — then use **Reset browser data** in the app, in each browser you used |
 | `./start.sh --port 8080` | a fixed port instead of the first free one |
@@ -96,7 +96,7 @@ The left navigation has four sections:
 
 | | |
 | --- | --- |
-| **Owner** | Your secrets (see below). Inside a secret: **Channels** (pair with helpers or other secrets, by paste or QR), **Replicas**, **Items** (**Add Item**, protect, verify, **View Payload**, **Remove Item**), **Shares** held for others, **Recovery**, and **Settings** — the secret's own protocol settings (timeout, unpair acknowledgement, whether incoming **unpair**, **share storage** and **verification** requests are auto-accepted or prompt) and publishing choices. |
+| **Owner** | Your secrets (see below). Inside a secret: **Channels** (pair with helpers or other secrets, by paste or QR), **Replicas**, **Items** (**Add Item**, protect, verify, **View Payload**, **Remove Item**), **Shares** held for others, **Recovery**, and **Settings** — the secret's own protocol settings (timeout, unpair acknowledgement, key rotation, whether incoming **unpair**, **share storage** and **verification** requests are auto-accepted or prompt) and publishing choices. |
 | **Participants** | The node's shared pool of provisioned helpers: provision up to a target, take one offline to simulate an unreachable peer (or bring it back), delete one. |
 | **Settings** | What the node is configured with and where each value came from, plus this browser's overrides of its helper pool defaults — pool size, minimum, recommended, pre-paired and transport mix. Overrides live in this browser and travel on each provisioning request. |
 | **Inspect** | The server's own view of itself (see [Debugging it](#debugging-it)). |
@@ -104,9 +104,10 @@ The left navigation has four sections:
 **View Payload** shows a published version of the item bag as it is
 distributed — including its replica group, when there is one. **Remove Item**
 publishes a new version without the item; it does not reach back into earlier
-versions, which still contain it. Each publish tells helpers which versions to
-keep — the three newest committed ones, plus the one being sent — so until three
-newer versions have committed, recovering an earlier version brings the item
+versions, which still contain it. Each publish tells helpers to keep the one
+being sent and one earlier version, which the SDK chooses by the protocol's
+rule (the newest whose round did not fall short of its threshold), so until a
+newer version has committed, recovering an earlier version brings the item
 back.
 
 ### Secrets
@@ -211,7 +212,7 @@ volume. It is published as `ghcr.io/derecalliance/reference-app` for
 
 ```
 docker run -d --name derec -p 5000:5000 -p 50051:50051 \
-  -v derec-data:/var/lib/derec ghcr.io/derecalliance/reference-app:0.0.11
+  -v derec-data:/var/lib/derec ghcr.io/derecalliance/reference-app:1.0.0-alpha.5
 ```
 
 **[docs/DOCKER.md](docs/DOCKER.md) is the image's reference:** tags and
@@ -227,12 +228,14 @@ run it with plain Compose. Add `-f compose.build.yaml`, or use
 
 ### The SDK
 
-Both halves are built against SDK **0.0.9**, and the app's version is the same
-number.
+Both halves are built against SDK **1.0.0-alpha.5**, and the app's version is
+the same number. The SDK speaks DeRec protocol 1.0 and still interoperates with
+peers on 0.0.10, 0.0.11 and 0.1.0.
 
-Both are taken from the registries: `derec-library` and `derec-proto` from
-crates.io, `@derec-alliance/web` from npm. No sibling checkout is needed for
-anything, including the Docker build and the end-to-end tests.
+Both are taken from the registries, pinned exactly: `derec-library` and
+`derec-proto` (`=1.0.0-alpha.5`) from crates.io, `@derec-alliance/web`
+(`1.0.0-alpha.5`, npm dist-tag `alpha`) from npm. No sibling checkout is needed
+for anything, including the Docker build and the end-to-end tests.
 
 The backend generates its own gRPC transport service, because the published
 `derec-proto` ships message types only. The `.proto` files that needs are
@@ -312,9 +315,9 @@ What the specs cover:
 | `share-contact` | the Share Contact modal's layout and superseded contacts |
 | `qr-scan` | pairing by camera, with a faked decoder, and releasing the camera |
 | `sharing` | the secret lifecycle: protect, verify, discover, a second item, **Remove Item** |
-| `recovery` | reconstruction, every version found, `restore`, unpairing |
+| `recovery` | reconstruction, every version found, `restore` (a replica group is left behind), unpairing |
 | `replicas` | replica groups against provisioned helpers: fingerprint gate, a three-member group, mirroring, sync check, forget, eviction |
-| `browser-replica` | two browsers pairing as replicas in both directions, the mirrored copy arriving only after both confirm, the adoption dialog appearing, and the replica group in View Payload |
+| `browser-replica` | two browsers pairing as replicas in both directions, the mirrored copy arriving only after both confirm, the adoption dialog appearing, mirroring continuing after adoption, and the replica group in View Payload |
 | `grpc` | the transport matrix described below |
 | `participants` | the Participants section: provisioning, deleting, pre-pairing limits |
 | `settings` | the Settings section's pool defaults and their reset, and a secret's own protocol settings |
@@ -438,7 +441,8 @@ One gap remains, and it is in the library:
 
 One rule is worth knowing when reading the sharing code: **never derive a
 publishing round's version.** Rounds are keyed by version and several run
-concurrently — confirming a replica's fingerprint publishes one — so anything
+concurrently — confirming a replica's fingerprint starts the app's first sync,
+and completing an unpair makes the library publish one — so anything
 that guesses (`bag.version + 1`) or takes the first version it sees in a batch
 of events will end up watching a round nobody dispatched. Read it back from
 `ProtectSecretStarted`. Both bugs of this shape have been fixed and are covered
@@ -662,11 +666,11 @@ A replica backed by a *real second device* works too, and is what the feature ul
 
 After the pairing handshake, the replica channel sits in `Pending` — it cannot receive anything yet. Each side independently derives the same `XXXX-XXXX-XXXX-XXXX` code from the shared key. A helper-backed replica confirms its own side automatically — it is an unattended fixture with no operator to read a code back to — so all that is left is confirming this device's side in the dialog that appears. Between two browsers there is no such shortcut: compare the two codes out of band (read them to each other, screenshot, etc.), then confirm on each side separately.
 
-Only once **both** sides have confirmed does the channel move to `Paired`. This gate is enforced by the protocol library itself — it selects share targets from its own `Paired` channel table — not by app code, so there is no client-side bypass. A mirrored copy pushed before the destination has confirmed is ignored; the destination pulls it once it confirms.
+Only once **both** sides have confirmed does the channel move to `Paired`. This gate is enforced by the protocol library itself — it selects share targets from its own `Paired` channel table — not by app code, so there is no client-side bypass. From SDK 0.1.0 the source's confirmation publishes nothing by itself: the app releases the secret and the group key with its first sync as soon as the source confirms (an empty publish when the secret holds no items yet). A mirrored copy pushed before the destination has confirmed is ignored; the destination pulls it once it confirms.
 
 ### Adoption (destructive — erases the destination secret)
 
-The first time a `ReplicaDestination` receives the source's mirrored secret, adopting it **wipes that secret's existing contents** and replaces them with the source owner's — items, helper roster, everything. The destination keeps adopting the *source's* secret id (its own replica id is untouched, as noted above), and afterwards enables auto reply-to so helpers — whose stored endpoint still points at the source — route their responses to the new device instead.
+The first time a `ReplicaDestination` receives the source's mirrored secret, adopting it **erases that secret's existing contents** and replaces them with the source owner's — items, helper roster, everything. The library has already installed the mirrored copy in the destination's own stores when the offer appears; adopting moves it to the *source's* secret id and drops what was the destination's own (`rebindPartition`), rather than calling `restore`, which from SDK 1.0 never writes a replica group and would leave the device outside the group it just joined. Its own replica id is untouched, as noted above, and auto reply-to is on so helpers — whose stored endpoint still points at the source — route their responses to the new device instead.
 
 Because this is destructive, adoption sits behind a confirmation dialog whose default action is **Cancel** (autofocused, and what Escape/backdrop-click resolve to). Confirming requires a deliberate click on a separate, clearly-marked destructive action. Cancelling discards the offered payload and destroys nothing — the source's next sync re-offers it.
 
@@ -681,8 +685,9 @@ follows the identical protocol path an owner's second device would.
 `apps/web/e2e/browser-replica.spec.ts` covers the browser-to-browser variant:
 pairing as replicas in both directions with both sides confirming the
 fingerprint, the copy arriving only once both have confirmed, the adoption
-dialog being offered, and the replica group showing in View Payload. Confirming
-adoption itself — the destructive step above — is not automated.
+dialog being offered, adoption on confirmation, the adopted device still
+receiving the source's next publish, and the replica group showing in View
+Payload.
 
 ---
 

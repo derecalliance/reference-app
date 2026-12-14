@@ -10,7 +10,6 @@ import { SecretSettingsTab } from './SecretSettingsTab'
 const policy: PublishPolicy = {
   defaultThreshold: 2,
   defaultWeights: { '901': 2 },
-  helperRetention: { mode: 'latestCommitted' },
   proofCleanup: { mode: 'manual' },
 }
 
@@ -87,9 +86,7 @@ describe('SecretSettingsTab publishing choices', () => {
   it('saves the changed choices and keeps the rest of the policy', () => {
     const onSave = render()
 
-    click(field('vs-retention-select'))
     click(field('vs-cleanup-auto'))
-    click(field('vs-cleanup-lastN'))
     setValue(field('vs-cleanup-n'), '2')
     click(button('Save'))
 
@@ -97,7 +94,6 @@ describe('SecretSettingsTab publishing choices', () => {
     expect(onSave.mock.calls[0][0].policy).toEqual({
       defaultThreshold: 2,
       defaultWeights: { '901': 2 },
-      helperRetention: { mode: 'select' },
       proofCleanup: { mode: 'auto', criterion: 'lastN', n: 2 },
     })
   })
@@ -109,13 +105,19 @@ describe('SecretSettingsTab publishing choices', () => {
     expect(host.textContent).toContain('The threshold and helper weights are on the Channels tab')
   })
 
-  it('says that following the retention rule in select mode keeps every copy when the choice is not known', () => {
+  /**
+   * From SDK 1.0.0-alpha.5 the library chooses the version helpers keep, so
+   * there is nothing to choose and no cleanup that follows it.
+   */
+  it('offers no choice of the version helpers keep, and says the library makes it', () => {
     render()
-
-    click(field('vs-retention-select'))
     click(field('vs-cleanup-auto'))
 
-    expect(host.textContent).toContain('every copy is kept')
+    expect(host.querySelector('[name="vs-retention"]')).toBeNull()
+    expect(host.querySelector('#vs-cleanup-retention')).toBeNull()
+    expect(host.querySelector('#vs-cleanup-lastN')).toBeNull()
+    expect(field('vs-cleanup-n').value).toBe('3')
+    expect(host.textContent).toContain('The DeRec library chooses which earlier version helpers keep')
   })
 })
 

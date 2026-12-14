@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 DeRec Alliance. All rights reserved.
 
-import { useId, useState } from 'react'
+import { useState } from 'react'
 
 import { errorText } from '../errorText'
 import { ModalFrame } from '../ModalFrame'
@@ -32,7 +32,6 @@ interface JoinGroupModalProps {
 export function JoinGroupModal({ recovered, onClose, onJoin, onJoinThrough }: JoinGroupModalProps) {
   const [joining, setJoining] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const limitationId = useId()
 
   async function joinThrough(member: RecoveredSecretReplica) {
     setJoining(member.replicaId)
@@ -75,10 +74,7 @@ export function JoinGroupModal({ recovered, onClose, onJoin, onJoinThrough }: Jo
                   className="secondary small"
                   onClick={() => void joinThrough(m)}
                   disabled={joining !== null}
-                  // Left usable on purpose: the pairing itself works, and the
-                  // reference app shows where the library stops (see the note).
-                  title="When this node runs that member, pair with it directly — nothing to copy. Blocked by a known SDK 0.0.9 limitation: see the note below."
-                  aria-describedby={limitationId}
+                  title="When this node runs that member, pair with it directly — nothing to copy."
                 >
                   {joining === m.replicaId ? 'Pairing…' : `Join through ${nameOf(m)}`}
                 </button>
@@ -104,13 +100,6 @@ export function JoinGroupModal({ recovered, onClose, onJoin, onJoinThrough }: Jo
             recovering secret holds.
           </li>
         </ol>
-
-        <p className="field-error" role="note" id={limitationId}>
-          Known SDK 0.0.9 limitation: the member hands the secret over as soon as it confirms the code, and this
-          device ignores the handover until it has confirmed too — after which it cannot ask again. Confirm the
-          code here before the member does. A member this node runs confirms on its own at once, so joining
-          through one does not complete yet.
-        </p>
 
         <p className="empty-hint">
           Either way, this device gets no verification copies of earlier versions: a joining device receives

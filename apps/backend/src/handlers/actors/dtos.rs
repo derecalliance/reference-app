@@ -347,7 +347,10 @@ mod tests {
         assert!(json.get("browser_managed").is_none());
         assert!(json.get("last_polled_at").is_none());
         assert!(json.get("disabled").is_none());
-        assert!(json.get("fault").is_none(), "a helper behaving normally carries no fault");
+        assert!(
+            json.get("fault").is_none(),
+            "a helper behaving normally carries no fault"
+        );
     }
 
     #[test]

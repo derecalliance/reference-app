@@ -115,11 +115,13 @@ function messageOf(err: unknown, fallback: string): string {
  * What happens next once this device has confirmed, from its side of the
  * mirror.
  *
- * The library publishes the mirror itself the moment `verify_fingerprint`
- * promotes the channel on a source, so nothing here asks for "Sync now". A
- * helper confirms itself server-side and takes that copy at once; a browser
- * destination that has not confirmed yet drops it, and fetches the copy itself
- * when it does — which is what its row's "Syncing…" is.
+ * Once `verify_fingerprint` promotes the channel on a source, the app
+ * publishes the mirror itself (the automatic first sync: from SDK 0.1.0 the
+ * library leaves that decision to the application), so nothing here asks for
+ * "Sync now". A helper confirms itself server-side and takes that copy at
+ * once; a browser destination that has not confirmed yet ignores it, and
+ * fetches the copy itself when it does — which is what its row's "Syncing…"
+ * is.
  */
 function afterConfirmText(direction: ReplicaPairingRole, name: string, peerIsHelper: boolean): string {
   if (direction !== 'replica_source') {

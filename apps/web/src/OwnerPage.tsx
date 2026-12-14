@@ -18,7 +18,6 @@ import { useServerDefaults, useSecretManager } from './secret/managerContext'
 import type {
   Attention,
   AttentionKind,
-  PublishChoice,
   StoreShareRequest,
   UnpairRequest,
   VerifyShareRequest,
@@ -76,6 +75,8 @@ import { AppMuiTheme } from './AppMuiTheme'
 import { ReplicaAdoptionDialog } from './ReplicaAdoptionDialog'
 import { effectiveRecommended } from './owner/recommendedParticipants'
 import { RepublishModal } from './owner/RepublishModal'
+import { RecognitionMessageModal } from './owner/RecognitionMessageModal'
+import { recognitionMessageOf } from './owner/recognitionMessage'
 import { publishReadiness } from './owner/publishGate'
 import { maxWeightFor, sharingProblems, sharingTotal, thresholdOutcome, thresholdRaisedText } from './owner/sharingSettings'
 import { SharingSettingsPanel } from './owner/SharingSettingsPanel'
@@ -101,8 +102,8 @@ import { ReplicaAdoptionBlockedScreen } from './ReplicaAdoptionBlockedScreen'
 import { AddItemModal } from './owner/AddItemModal'
 import { RemoveItemModal } from './owner/RemoveItemModal'
 import { VerificationCopiesPanel } from './owner/VerificationCopiesPanel'
-import { NotificationsPanel } from './owner/NotificationsPanel'
-import { unreadCount } from './secret/notifications'
+import { ActivityPanel } from './owner/ActivityPanel'
+import { unreadCount } from './secret/activity'
 import { EditIdentityModal } from './owner/EditIdentityModal'
 import { LinkChannelModal } from './owner/LinkChannelModal'
 import { OwnerParticipantPanel } from './owner/OwnerParticipantPanel'
@@ -136,6 +137,8 @@ interface Props {
    * once, then the route drops it, so clicking the bell again opens it again.
    */
   requestedTab?: SecretRouteTab
+  /** The Activity tab's row the route asks to show — the alert picked on the bell. */
+  requestedActivityId?: string
 }
 
 /**
@@ -145,7 +148,7 @@ interface Props {
  */
 export default memo(OwnerPage)
 
-function OwnerPage({ runtime, requestedTab }: Props) {
+function OwnerPage({ runtime, requestedTab, requestedActivityId }: Props) {
   /**
    * Follow the engine's state, which is the only writer of it — the secret record
    * included. Subscribing rather than keeping copies is what stops the engine and
@@ -209,18 +212,30 @@ function OwnerPage({ runtime, requestedTab }: Props) {
   // The route asks for a tab: open it while rendering (React's pattern for
   // state that follows a prop), then hand the URL back without the request, so
   // the next ask is a change again.
-  const [seenTabRequest, setSeenTabRequest] = useState<SecretRouteTab | undefined>(undefined)
-  if (requestedTab !== seenTabRequest) {
-    setSeenTabRequest(requestedTab)
-    if (requestedTab) setActiveTab(requestedTab)
+  const tabRequest = requestedTab ? `${requestedTab}/${requestedActivityId ?? ''}` : undefined
+  const [seenTabRequest, setSeenTabRequest] = useState<string | undefined>(undefined)
+  // The activity the bell opened the tab on stays highlighted after the route
+  // drops the request, until another tab is chosen.
+  const [focusedActivityId, setFocusedActivityId] = useState<string | undefined>(undefined)
+  if (tabRequest !== seenTabRequest) {
+    setSeenTabRequest(tabRequest)
+    if (requestedTab) {
+      setActiveTab(requestedTab)
+      setFocusedActivityId(requestedActivityId)
+    }
   }
   useEffect(() => {
     if (requestedTab) replaceRoute({ kind: 'secret', id: runtime.state().secret.id })
-  }, [requestedTab, runtime])
+  }, [requestedTab, requestedActivityId, runtime])
+  const selectTab = (tab: ActiveTab) => {
+    setActiveTab(tab)
+    setFocusedActivityId(undefined)
+  }
   const [shareOpen, setShareOpen] = useState(false)
   const [pairOpen, setPairOpen] = useState(false)
   const [protectOpen, setProtectOpen] = useState(false)
   const [republishOpen, setRepublishOpen] = useState(false)
+  const [recognitionOpen, setRecognitionOpen] = useState(false)
   const [itemToRemove, setItemToRemove] = useState<Item | null>(null)
   const [identityOpen, setIdentityOpen] = useState(false)
   /** The role the Pair dialog opens on — set by Join group, which pairs as a replica destination. */
@@ -742,13 +757,13 @@ function OwnerPage({ runtime, requestedTab }: Props) {
   const ownerStartPairing = (contact: ContactMessage, role: PairingRole, peerName?: string) =>
     runtime.startPairing(contact, role, peerName)
 
-  async function ownerAddItem(name: string, data: string, choice: PublishChoice): Promise<PublishedRound | null> {
-    const round = await runtime.addItem(name, data, choice)
+  async function ownerAddItem(name: string, data: string): Promise<PublishedRound | null> {
+    const round = await runtime.addItem(name, data)
     if (round !== null) setActiveTab('secrets')
     return round
   }
 
-  const ownerRemoveItem = (itemId: string, choice: PublishChoice) => runtime.removeItem(itemId, choice)
+  const ownerRemoveItem = (itemId: string) => runtime.removeItem(itemId)
 
   // Adding and removing an item both publish a new bag version, so both need
   // enough channels that can actually receive a share. A channel the library
@@ -968,15 +983,8 @@ function OwnerPage({ runtime, requestedTab }: Props) {
   ): Promise<void> {
     setRemovingReplicaIds(prev => new Set(prev).add(peerReplicaId))
     try {
-      // Announces the removal, then publishes the roster that omits the member
-      // as the next version. A secret with no items has no roster to publish,
-      // so the removal stays pending until one exists.
-      const outcome = await runtime.evictReplica(peerReplicaId)
-      if (outcome === 'announced') {
-        reportInfo(
-          'Removal announced. It completes on the next publish — this secret holds no items to publish yet.',
-        )
-      }
+      // Drops the member and publishes the roster that omits it, in one call.
+      await runtime.evictReplica(peerReplicaId)
 
       // Drop the app-side records unconditionally. The library has flagged the
       // member either way, and leaving these behind is what stranded rows
@@ -1782,7 +1790,19 @@ function OwnerPage({ runtime, requestedTab }: Props) {
           pendingChannelIds={unconfirmedChannelIds}
           publishContext={runtime.publishContext()}
           onClose={() => { setRepublishOpen(false); runtimeRef.current?.setBusy(false) }}
-          onRepublish={choice => runtime.republish(choice)}
+          onRepublish={() => runtime.republish()}
+        />
+      )}
+
+      {recognitionOpen && (
+        <RecognitionMessageModal
+          participants={secret.participants}
+          pendingChannelIds={unconfirmedChannelIds}
+          items={secret.itemBag?.currentVersion.items ?? []}
+          currentMessage={recognitionMessageOf(secret.itemBag?.currentVersion.items ?? [])?.data ?? null}
+          publishContext={runtime.publishContext()}
+          onClose={() => { setRecognitionOpen(false); runtimeRef.current?.setBusy(false) }}
+          onSave={message => runtime.setRecognitionMessage(message)}
         />
       )}
 
@@ -1849,11 +1869,11 @@ function OwnerPage({ runtime, requestedTab }: Props) {
               { id: 'copies', label: 'Verification Copies', count: copiesContext.usage.length },
               { id: 'shares', label: 'Shares', count: (secret.heldShares ?? []).length },
               { id: 'recovery', label: 'Recovery', count: (secret.recoveredSecrets ?? []).length },
-              { id: 'notifications', label: 'Notifications', count: unreadCount(secret.notifications).total },
+              { id: 'activity', label: 'Activity', count: unreadCount(secret.activity).total },
               { id: 'settings', label: 'Settings' },
             ]}
             active={activeTab}
-            onSelect={setActiveTab}
+            onSelect={selectTab}
           />
 
           <div className="tab-panel" role="tabpanel">
@@ -1930,7 +1950,7 @@ function OwnerPage({ runtime, requestedTab }: Props) {
               />
             )}
             {activeTab === 'secrets' && (
-              <ItemBagPanel bag={secret.itemBag} participants={secret.participants} pendingRounds={secret.pendingProtectRounds ?? []} onVerify={ownerVerifyShares} onVerifyClose={() => runtimeRef.current?.setBusy(false)} onAddItem={() => setProtectOpen(true)} onRemoveItem={setItemToRemove} publishDisabledReason={publishBlockedReason} onRemoveVersion={version => runtime.removeVersion(version)} lastAutoVerification={secret.verificationSchedule ? secret.lastAutoVerification : undefined} onRepublish={() => setRepublishOpen(true)} defaultThreshold={thresholdShown.threshold} thresholdPercent={thresholdShown.percent} thresholdRaisedNote={thresholdRaisedText(thresholdShown, sharingTotal(shareTargets, publishPolicy))} />
+              <ItemBagPanel bag={secret.itemBag} participants={secret.participants} pendingRounds={secret.pendingProtectRounds ?? []} onVerify={ownerVerifyShares} onVerifyClose={() => runtimeRef.current?.setBusy(false)} onAddItem={() => setProtectOpen(true)} onSetRecognitionMessage={() => setRecognitionOpen(true)} onRemoveItem={setItemToRemove} publishDisabledReason={publishBlockedReason} onRemoveVersion={version => runtime.removeVersion(version)} lastAutoVerification={secret.verificationSchedule ? secret.lastAutoVerification : undefined} onRepublish={() => setRepublishOpen(true)} defaultThreshold={thresholdShown.threshold} thresholdPercent={thresholdShown.percent} thresholdRaisedNote={thresholdRaisedText(thresholdShown, sharingTotal(shareTargets, publishPolicy))} />
             )}
             {activeTab === 'copies' && (
               <VerificationCopiesPanel
@@ -1965,11 +1985,12 @@ function OwnerPage({ runtime, requestedTab }: Props) {
                 onSave={saveSecretSettings}
               />
             )}
-            {activeTab === 'notifications' && (
-              <NotificationsPanel
-                notifications={secret.notifications ?? []}
-                onMarkRead={ids => runtime.markNotificationsRead(ids)}
-                onOpenLink={setActiveTab}
+            {activeTab === 'activity' && (
+              <ActivityPanel
+                activity={secret.activity ?? []}
+                focusedId={focusedActivityId}
+                onMarkRead={ids => runtime.markAlertsRead(ids)}
+                onOpenLink={selectTab}
               />
             )}
             {activeTab === 'recovery' && (

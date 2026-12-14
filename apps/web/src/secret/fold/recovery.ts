@@ -17,7 +17,7 @@ import type { EventHandlers, EventOf, FoldContext } from './context'
 import { dispatchFailed } from './outcomes'
 
 /** How each `RecoveryShareCorrupted` reason reads in a sentence. */
-const CORRUPTION_TEXT: Record<CorruptionReason, string> = {
+export const CORRUPTION_TEXT: Record<CorruptionReason, string> = {
   Malformed: 'an unreadable recovery share (no decodable share for this secret and version)',
   InvalidProof: 'a recovery share that fails its own proof',
   Forged: 'a recovery share whose group reconstructs to no valid secret, or that reconstructs alone',
@@ -33,7 +33,7 @@ const CORRUPTION_TEXT: Record<CorruptionReason, string> = {
  * verification — a hash over the bytes the helper still holds — keeps passing.
  * Blaming the helper there sends the owner to unpair a healthy one.
  */
-const CORRUPTION_ADVICE: Record<CorruptionReason, string> = {
+export const CORRUPTION_ADVICE: Record<CorruptionReason, string> = {
   Malformed:
     'Either this version was protected before an SDK upgrade that changed the share format — ' +
     'protecting a new version replaces it — or the helper is damaged or compromised.',
@@ -153,20 +153,25 @@ function closeWithDispute(
 
 /** Discovery and secret-recovery events. */
 export const recoveryHandlers = {
-  // `restore` wrote no channel for this roster entry — the recovered roster
-  // named no endpoint the library can use. Everything else was restored; this
-  // peer needs pairing again to be reachable. The restore command leaves the
-  // helper out of the participant list.
+  // `restore` wrote no channel for this roster entry: the recovered roster
+  // named no endpoint the library can use (`NoTransports`), or it is a member
+  // of the replica group, which SDK 1.0's `restore` never writes
+  // (`ReplicaGroupDropped`). Everything else was restored; this peer needs
+  // pairing again to be reachable. The restore command leaves it out of the
+  // participant list.
   PeerNotRestored: (current, event, ctx) => {
     const who =
       event.replica_id !== undefined
         ? `replica ${event.replica_id}`
         : `helper on channel ${event.channel_id}`
-    ctx.notify.error(
-      `The ${who} could not be restored (${event.reason}) — pair with it again to reach it.`,
-      undefined,
-      { channelId: event.channel_id, replicaId: event.replica_id, reason: event.reason },
-    )
+    const details = { channelId: event.channel_id, replicaId: event.replica_id, reason: event.reason }
+    if (event.reason === 'ReplicaGroupDropped') {
+      ctx.notify.info(
+        `The ${who} was not restored: a restore rebuilds no replica group. Pair it with this device again to rejoin it.`,
+      )
+    } else {
+      ctx.notify.error(`The ${who} could not be restored (${event.reason}) — pair with it again to reach it.`, undefined, details)
+    }
     ctx.log({
       role: 'owner',
       flow: 'recovery',
@@ -305,13 +310,13 @@ export const recoveryHandlers = {
     return next
   },
 
-  // From `start`, a request that could not be dispatched. From `tick`
-  // (SDK 0.0.11), a helper that did not answer within the share-response
-  // timeout: the library decides on the shares in hand next, so that one is
-  // only noted on the progress.
+  // `reason: "TimedOut"`: a helper that did not answer within the
+  // share-response timeout, reported by `tick`; the library decides on the
+  // shares in hand next, so that one is only noted on the progress. Anything
+  // else is a request that could not be dispatched.
   RecoverSecretFailed: (current, event, ctx) => {
     const progress = current.recoveryProgress
-    if (event.error !== 'timeout' || !progress || progress.version !== event.version) {
+    if (event.reason !== 'TimedOut' || !progress || progress.version !== event.version) {
       return dispatchFailed(current, event, ctx)
     }
     ctx.log({
@@ -319,7 +324,7 @@ export const recoveryHandlers = {
       flow: 'recovery',
       step: 'RecoverSecretFailed',
       description: `${helperName(current, event.channel_id)} did not answer the share request for v${event.version} in time`,
-      payload: { channelId: event.channel_id, version: event.version, error: event.error },
+      payload: { channelId: event.channel_id, version: event.version, reason: event.reason, error: event.error },
     })
     if ((progress.timedOut ?? []).includes(event.channel_id)) return current
     return {

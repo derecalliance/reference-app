@@ -25,10 +25,24 @@ function storageKey(localSecretId: string): string {
   return `${STORAGE_PREFIX}${localSecretId}`
 }
 
+/** A random u64, never `0`: the protocol reserves it for "no replica id". */
 function mint(): bigint {
   const buf = new BigUint64Array(1)
-  crypto.getRandomValues(buf)
+  do {
+    crypto.getRandomValues(buf)
+  } while (buf[0] === 0n)
   return buf[0]
+}
+
+/** A stored id, or `null` when it is not one the protocol accepts. */
+function parseStored(stored: string | null): bigint | null {
+  if (stored === null) return null
+  try {
+    const id = BigInt(stored)
+    return id > 0n && id < 2n ** 64n ? id : null
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -40,26 +54,14 @@ function mint(): bigint {
  * The runtime mints the id when the secret starts, before its page can render.
  */
 export function readReplicaId(localSecretId: string): bigint | null {
-  const stored = localStorage.getItem(storageKey(localSecretId))
-  if (stored === null) return null
-  try {
-    return BigInt(stored)
-  } catch {
-    return null
-  }
+  return parseStored(localStorage.getItem(storageKey(localSecretId)))
 }
 
 /** This secret's replica id, minting and persisting one on first use. */
 export function getOrCreateReplicaId(localSecretId: string): bigint {
   const key = storageKey(localSecretId)
-  const stored = localStorage.getItem(key)
-  if (stored !== null) {
-    try {
-      return BigInt(stored)
-    } catch {
-      // Corrupt value — fall through and mint a fresh one.
-    }
-  }
+  const stored = parseStored(localStorage.getItem(key))
+  if (stored !== null) return stored
   const id = mint()
   localStorage.setItem(key, id.toString())
   return id

@@ -9,7 +9,7 @@ export type ActiveTab =
   | 'copies'
   | 'shares'
   | 'recovery'
-  | 'notifications'
+  | 'activity'
   | 'settings'
 
 export interface OwnerTab {

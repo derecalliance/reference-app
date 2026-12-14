@@ -63,6 +63,7 @@ function render(
         pendingRounds={pendingRounds}
         onVerify={onVerify}
         onAddItem={() => {}}
+        onSetRecognitionMessage={() => {}}
         onRemoveItem={() => {}}
         publishDisabledReason={null}
         onRepublish={() => {}}

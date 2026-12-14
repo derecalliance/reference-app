@@ -172,6 +172,7 @@ async fn spawn_helper(state: &Arc<Node>, mode: TransportMode) -> (Uuid, Addr<Pro
     state
         .runtime
         .spawn(&actor, &test_settings())
+        .await
         .expect("the helper starts");
 
     let addr = state
@@ -211,7 +212,9 @@ async fn register_owner(state: &Arc<Node>) -> Owner {
         threshold: 2,
         replica_id: Some(rand::random()),
         http_client: state.http_client.clone(),
-        pool: state.pool.clone(),
+        stores: derec_backend::infrastructure::actors::protocol::ProtocolStores::Sql(
+            state.pool.clone(),
+        ),
         actor_id: actor.id,
         local_delivery: None,
         replay_guard: Default::default(),
@@ -366,7 +369,7 @@ pub async fn recorded_transports(rig: &Rig) -> Vec<derec_proto::TransportProtoco
     let ChannelRecord::Helper(helper) = record else {
         panic!("a helper pairing writes a helper record");
     };
-    helper.transports
+    helper.transports.into_vec()
 }
 
 /// Shut down `rig`'s gRPC listener — the address the peer's first advertised

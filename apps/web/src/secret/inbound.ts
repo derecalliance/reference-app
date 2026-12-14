@@ -5,7 +5,9 @@ import { StatusEnum, type DeRecEvent, type PendingActionKind } from '@derec-alli
 
 import { classifyInboundPairing } from '../inboundPairing'
 import type { Secret, SecretConfig } from '../types'
+import { withActivity } from './activity'
 import type { ChannelUpdateClock } from './channelUpdates'
+import { requestKey } from './fold/activity'
 import type { Attention, StoreShareRequest, SecretLogger, VerifyShareRequest } from './types'
 
 type ActionRequired = Extract<DeRecEvent, { type: 'ActionRequired' }>
@@ -61,6 +63,25 @@ function peerNameOn(current: Secret, channelId: string): string {
   return current.participants.find(h => h.channelId === channelId)?.name || 'Unknown peer'
 }
 
+/**
+ * `current` with a counterparty's request recorded as waiting on the owner's
+ * decision. Settled by the decision — see `SecretRuntime.acceptAttention` and
+ * `rejectAttention` — under the same key.
+ */
+function awaitingDecision(
+  current: Secret,
+  key: string,
+  request: { kind: 'pairing' | 'helping' | 'unpairing'; title: string; link: 'participants' | 'shares' },
+): Secret {
+  return withActivity(current, {
+    ...request,
+    key,
+    status: 'in_progress',
+    detail: 'Waiting for your decision.',
+    alert: 'info',
+  })
+}
+
 /** A request the protocol can answer without asking anyone. */
 const acceptAutomatically: InboundHandler = async (event, current, ctx) => ({
   secret: await ctx.acceptAndFold(
@@ -94,6 +115,11 @@ const INBOUND: Record<PendingActionKind, InboundHandler> = {
       event.sender_kind,
     )
     ctx.raiseAttention({ kind: 'pairing', blocksDrain: true, payload: confirmation })
+    const asking = awaitingDecision(current, requestKey('pair', channelId), {
+      kind: 'pairing',
+      title: confirmation.replica ? `${peerName} asks to pair as a replica` : `${peerName} asks to pair`,
+      link: 'participants',
+    })
     ctx.log({
       role: 'owner',
       flow: 'pairing',
@@ -103,7 +129,7 @@ const INBOUND: Record<PendingActionKind, InboundHandler> = {
         : `Pairing request from "${peerName}" — waiting for user confirmation`,
       payload: { channelId, senderKind: event.sender_kind, localRole: confirmation.replica?.localRole ?? null },
     })
-    return { secret: current, holdBack: true }
+    return { secret: asking, holdBack: true }
   },
 
   StoreShare: async (event, current, ctx) => {
@@ -137,7 +163,14 @@ const INBOUND: Record<PendingActionKind, InboundHandler> = {
       description: `Share storage request from "${peerName}" — waiting for confirmation`,
       payload: { channelId, version: event.version },
     })
-    return { secret: current, holdBack: true }
+    return {
+      secret: awaitingDecision(current, requestKey('store', channelId, request.version), {
+        kind: 'helping',
+        title: `${peerName} asks this secret to store its share of v${request.version}`,
+        link: 'shares',
+      }),
+      holdBack: true,
+    }
   },
 
   VerifyShare: async (event, current, ctx) => {
@@ -159,10 +192,16 @@ const INBOUND: Record<PendingActionKind, InboundHandler> = {
         description: `Verification request from "${peerName}" (version ${request.version}) — auto-accepting`,
         payload: { channelId, version: request.version },
       })
+      const answered = await ctx.acceptAndFold(event.action, current, 'Failed to auto-accept verification request', {
+        channelId,
+        version: request.version,
+      })
       return {
-        secret: await ctx.acceptAndFold(event.action, current, 'Failed to auto-accept verification request', {
-          channelId,
-          version: request.version,
+        secret: withActivity(answered, {
+          kind: 'helping',
+          status: 'done',
+          title: `Proved to ${peerName} that this secret holds its share of v${request.version}`,
+          link: 'shares',
         }),
         holdBack: false,
       }
@@ -176,7 +215,14 @@ const INBOUND: Record<PendingActionKind, InboundHandler> = {
       description: `Verification request from "${peerName}" — waiting for confirmation`,
       payload: { channelId, version: event.version },
     })
-    return { secret: current, holdBack: true }
+    return {
+      secret: awaitingDecision(current, requestKey('prove', channelId, request.version), {
+        kind: 'helping',
+        title: `${peerName} asks this secret to prove it holds its share of v${request.version}`,
+        link: 'shares',
+      }),
+      holdBack: true,
+    }
   },
 
   Unpair: async (event, current, ctx) => {
@@ -210,12 +256,48 @@ const INBOUND: Record<PendingActionKind, InboundHandler> = {
       description: `Unpair request from "${peerName}" — waiting for confirmation`,
       payload: { channelId },
     })
-    return { secret: current, holdBack: true }
+    return {
+      secret: awaitingDecision(current, requestKey('unpair', channelId), {
+        kind: 'unpairing',
+        title: `${peerName} asks to unpair`,
+        link: 'participants',
+      }),
+      holdBack: true,
+    }
   },
 
   PrePair: acceptAutomatically,
-  Discovery: acceptAutomatically,
-  GetShare: acceptAutomatically,
+
+  Discovery: async (event, current, ctx) => {
+    const outcome = await acceptAutomatically(event, current, ctx)
+    return {
+      ...outcome,
+      secret: withActivity(outcome.secret, {
+        kind: 'helping',
+        status: 'done',
+        title: `Told ${peerNameOn(current, event.channel_id)} which of its shares this secret holds`,
+        link: 'shares',
+      }),
+    }
+  },
+
+  // Someone recovering their secret with the share this secret holds: worth
+  // telling the owner, who may know whether that someone should be.
+  GetShare: async (event, current, ctx) => {
+    const outcome = await acceptAutomatically(event, current, ctx)
+    const peerName = peerNameOn(current, event.channel_id)
+    return {
+      ...outcome,
+      secret: withActivity(outcome.secret, {
+        kind: 'helping',
+        status: 'done',
+        title: `Sent ${peerName} its share${event.version === undefined ? '' : ` of v${event.version}`} for a recovery`,
+        detail: `${peerName} is recovering its secret. If that is unexpected, tell ${peerName} through another channel.`,
+        link: 'shares',
+        alert: 'info',
+      }),
+    }
+  },
 
   // Accepted without asking, unless it is older than an update already
   // applied on the channel: delivered late, it would move the peer back to

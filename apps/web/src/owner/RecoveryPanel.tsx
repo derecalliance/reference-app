@@ -12,6 +12,7 @@ import { ClickToCopyCode } from './primitives'
 import { JoinGroupModal } from './JoinGroupModal'
 import { joinableMembers } from './replicaJoin'
 import { decodeItemText } from './recoveredSecret'
+import { recoveredRecognitionMessage } from './recognitionMessage'
 import { findRecoveryFailure } from './recoveryFailures'
 import { isReplicaChannel } from '../ownerPairing'
 import { loadRawShare } from '../stores'
@@ -118,6 +119,35 @@ function DisputeNotice({ dispute }: { dispute: RecoveryDispute }) {
   )
 }
 
+/**
+ * The recognition message a recovered secret carries, put in front of the
+ * owner before anything else on the card. It is the one check that also
+ * catches a forgery the library reports as a plain recovery: colluding
+ * helpers whose honest peers stayed silent.
+ */
+function RecognitionMessageNotice({ message }: { message: string | null }) {
+  if (message === null) {
+    return (
+      <div className="card-sub-section" role="note">
+        <p className="recognition-message-line recognition-message-line--missing">
+          <strong>This secret carries no recognition message.</strong> A version published before you
+          set one, or written by another app, can lack it. If you set one, this secret may be a fake:
+          check its items before you recover.
+        </p>
+      </div>
+    )
+  }
+  return (
+    <div className="card-sub-section">
+      <h4 className="sub-heading">Recognition message</h4>
+      <blockquote className="recognition-message-quote">{message}</blockquote>
+      <p className="empty-hint">
+        Recover only if you wrote this. Anyone who forged this secret could not know it.
+      </p>
+    </div>
+  )
+}
+
 function RecoveredSecretCard({
   recovered,
   onRestoreFromBag,
@@ -132,7 +162,12 @@ function RecoveredSecretCard({
   const [revealedItems, setRevealedItems] = useState<Set<string>>(new Set())
   const [restoring, setRestoring] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
+  // The owner's own word that the recognition message is theirs; asked for
+  // afresh each time the dialog opens.
+  const [messageRecognised, setMessageRecognised] = useState(false)
   const [joinOpen, setJoinOpen] = useState(false)
+  const recognitionMessage = recoveredRecognitionMessage(recovered.snapshot.items)
+  const awaitingRecognition = recognitionMessage !== null && !messageRecognised
   // Live replicas mean joining is the library's recommendation over restoring.
   const canJoin = joinableMembers(recovered).length > 0
 
@@ -145,8 +180,13 @@ function RecoveredSecretCard({
     })
   }
 
+  function openConfirm() {
+    setMessageRecognised(false)
+    setConfirmOpen(true)
+  }
+
   async function handleConfirmRestore() {
-    if (restoring) return
+    if (restoring || awaitingRecognition) return
     setConfirmOpen(false)
     setRestoring(true)
     try {
@@ -165,7 +205,7 @@ function RecoveredSecretCard({
         <button
           type="button"
           className="primary recovered-restore-btn"
-          onClick={() => setConfirmOpen(true)}
+          onClick={openConfirm}
           disabled={restoring}
           title="Restore channels, item bag and shares from this recovered bag and exit recovery mode."
         >
@@ -222,6 +262,26 @@ function RecoveredSecretCard({
                 {namesOf(recovered.dispute.supportedBy)} returned, not necessarily yours.
               </p>
             )}
+            {recognitionMessage !== null ? (
+              <>
+                <p>This secret carries your recognition message:</p>
+                <blockquote className="recognition-message-quote">{recognitionMessage}</blockquote>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={messageRecognised}
+                    onChange={e => setMessageRecognised(e.target.checked)}
+                    disabled={restoring}
+                  />
+                  <span>I wrote this message</span>
+                </label>
+              </>
+            ) : (
+              <p>
+                <strong>This secret carries no recognition message.</strong> Recover from it only if you
+                recognise its items.
+              </p>
+            )}
             <p>
               This replaces every channel, item and share this device holds
               with what <strong>{recovered.label}</strong> (v{recovered.version})
@@ -245,7 +305,8 @@ function RecoveredSecretCard({
               <button
                 className="danger"
                 onClick={() => void handleConfirmRestore()}
-                disabled={restoring}
+                disabled={restoring || awaitingRecognition}
+                title={awaitingRecognition ? 'Confirm the recognition message is yours first' : undefined}
               >
                 {restoring ? 'Recovering…' : 'Recover from bag'}
               </button>
@@ -255,6 +316,7 @@ function RecoveredSecretCard({
       )}
       <div className="card-body">
         {recovered.dispute && <DisputeNotice dispute={recovered.dispute} />}
+        <RecognitionMessageNotice message={recognitionMessage} />
         <dl className="field-list">
           <div className="field-row">
             <dt>Secret ID</dt>

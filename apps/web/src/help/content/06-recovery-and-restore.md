@@ -80,7 +80,7 @@ A recovery needs shares from at least two helpers, so one helper can no longer h
 - **Disputed** — one secret was rebuilt, but other helpers hold valid shares of a different one that did not rebuild. The card is tagged **Disputed** and says who stands behind the secret and who disputes it.
 - **Conflict** — two or more different secrets were rebuilt. Each appears as its own card, tagged **Candidate 1 of 2** and so on, naming the helpers behind it and those behind the others.
 
-A critical notification says so as well. Either side may be yours: colluding helpers can forge a complete secret, and the honest ones may be too few to rebuild theirs. Reveal the items on each card and restore only the one you recognise. **Recover from bag** asks again, naming the helpers behind that secret. The helpers behind the other one may be compromised; unpairing them is your call, and the app never does it for you. Restoring one candidate clears the others.
+A critical alert on the **Activity** tab says so as well. Either side may be yours: colluding helpers can forge a complete secret, and the honest ones may be too few to rebuild theirs. Read the recognition message on each card, reveal the items, and restore only the one you recognise. **Recover from bag** asks again, naming the helpers behind that secret. The helpers behind the other one may be compromised; unpairing them is your call, and the app never does it for you. Restoring one candidate clears the others.
 ## 5. Restore, or join the group
 
 If the recovered secret still lives on a **replica**, the card also offers **Join group…**. While any replica is live, the library recommends joining over restoring: restoring next to a live replica makes this device claim the lost device's place. Neither path brings back verification copies of earlier versions.
@@ -90,30 +90,28 @@ If the recovered secret still lives on a **replica**, the card also offers **Joi
 - **Join through *member*** — for a member this node runs: pairs with it as its replica destination at once, nothing to copy.
 - **Pair as replica destination** — for any member: on that device, **Share Contact**; here, paste it into **Pair** as *Replica destination*. Confirm the fingerprint, and this device receives and adopts the secret.
 
-Known SDK 0.0.9 limitation: the member hands the secret over as soon as it confirms the code, and this device ignores that handover until it has confirmed too — after which it cannot ask again. Confirm the code here before the member does. A member this node runs confirms on its own at once, so joining through one does not complete yet.
+Confirm the code here as well: the member hands the secret over once it confirms, and this device takes it only after confirming too. From SDK 0.1.0 the order no longer matters — the member keeps the pairing channel reachable until this device answers on the group's, and this device fetches the copy itself once it confirms.
 
 ### Restore
 
-A recovered secret card shows the version, the secret id, every item (masked; reveal to check) and the helpers the bag names. Recovering writes nothing to this device's secret.
+A recovered secret card shows the version, the secret's [recognition message](04-protecting-secrets.md#recognition-message), the secret id, every item (masked; reveal to check) and the helpers the bag names. Recovering writes nothing to this device's secret.
 
-Click **Recover** on the card and confirm **Recover from bag**. This:
+Read the recognition message before anything else. A fake secret forged by colluding helpers cannot carry it, and when the honest helpers stay silent nothing else tells the fake apart: it arrives as an ordinary recovery, not as a dispute. When the secret carries no message the card says so. A version published before you set one, or a secret written by another app, can lack it legitimately; if you did set one, treat the secret as a possible fake.
+
+Click **Recover** on the card and confirm **Recover from bag**. When the secret carries a recognition message, the dialog shows it again and **Recover from bag** stays disabled until you tick *I wrote this message*. Recovering:
 
 - replaces every channel, item and share this device holds with what the bag carries, and leaves recovery mode;
 - takes back the channels to the helpers the bag names and tells each where to reach this device;
-- unpairs, on both sides, any other channel (one paired only to recover).
+- unpairs, on both sides, any other channel (one paired only to recover);
+- records the secret at the newest version any helper reported in discovery, so the next publish is numbered above what the helpers hold.
 
 It cannot be undone. The restored version cannot be verified (no proof material survives a restore); publish a new version to verify again.
 
 ### Restoring a secret that has replicas
 
-The bag also carries the secret's replica group, and restoring brings it back: the Replicas tab lists the replica again, and the next published version is mirrored to it as before.
+The bag also carries the secret's replica group, but restoring never rebuilds it (SDK 1.0): restore is for an owner that lost its other devices. The restored secret keeps this device's own identity and publishes as a lone owner; the Replicas tab lists no replica, and a notice and the Console say the group was not restored. Devices you still have join again by pairing with this one as replicas.
 
-A replica group only accepts versions from one of its own members, so the restored secret has to be one:
-
-- **On the device that held the group**, the secret keeps the identity it had.
-- **On a new device**, the secret takes over the identity of the device the bag was protected from — the group's source — because that is the device it replaces. The console logs *This device now answers to the replica group as its source*. Its next publish tells the replica where it is now. Keep only one of the two devices publishing: the old one, if it still runs, answers under the same identity.
-
-A secret restored on a new device by an earlier version of the app has no such identity, and every publish stops with *this secret belongs to a replica group that does not list this device*. Recover it again (Discover, Recover, Recover from bag) to fix it.
+While a replica is still live, prefer **Join group…** above: restoring leaves that replica behind, still holding the old secret.
 
 ## Shares held for others
 

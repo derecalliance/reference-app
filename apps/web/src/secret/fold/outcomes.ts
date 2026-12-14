@@ -31,6 +31,12 @@ const IGNORE_REASON_TEXT: Record<IgnoreReason, string> = {
   TimestampMismatch: "its envelope and inner timestamps differ (a peer on an SDK older than 0.0.9?)",
   StaleResponse: 'it answers a verification challenge a newer one replaced',
   Superseded: 'it asks to store a version older than the newest one held — a replayed or delayed request',
+  ProtocolVersionTooOld: "it names a protocol version below this secret's minimum",
+  // The envelope's version and the authenticated copy inside the payload
+  // differ: the envelope was altered in transit, or built by a peer that
+  // does not follow the protocol.
+  ProtocolVersionMismatch: 'its envelope names a different protocol version than the encrypted payload it carries',
+  KeyUnavailable: 'it is encrypted under a channel key epoch this device no longer holds or cannot reach',
 }
 
 // `start()` reports a result per target it dispatched to. A `*Started` is real
@@ -125,6 +131,30 @@ export const outcomeHandlers = {
       step: 'MessageIgnored',
       description: `Ignored a message on channel ${event.channel_id} — ${IGNORE_REASON_TEXT[event.reason]}`,
       payload: { channelId: event.channel_id, reason: event.reason, traceId: event.trace_id },
+    })
+    return current
+  },
+
+  // A peer's stored protocol version rose (SDK 1.0): its first message at a
+  // newer version. The library keeps it on the channel record and only ever
+  // raises it; the console says so, because it changes which 1.0 behaviours
+  // the library uses toward that peer (key rotation, linked unpair).
+  PeerVersionChanged: (current, event, ctx) => {
+    const who =
+      event.replica_id !== undefined
+        ? `Replica ${event.replica_id}`
+        : `The peer on channel ${event.channel_id}`
+    ctx.log({
+      role: 'owner',
+      flow: 'protocol',
+      step: 'PeerVersionChanged',
+      description: `${who} now speaks DeRec protocol ${event.to} (was ${event.from})`,
+      payload: {
+        channelId: event.channel_id,
+        replicaId: event.replica_id ?? null,
+        from: event.from,
+        to: event.to,
+      },
     })
     return current
   },

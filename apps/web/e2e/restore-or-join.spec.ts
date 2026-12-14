@@ -32,13 +32,7 @@ function fingerprintDialog(page: Page, peerName: string) {
   return page.locator('[role="dialog"]').filter({ hasText: `Confirm “${peerName}”` })
 }
 
-// Blocked by the SDK (docs/sdk-0.0.9-weighted-helpers-report.md, R4-2): on an
-// admission the member drops the pairing channel as it sends the handover, and
-// a joiner that has not confirmed the fingerprint yet ignores that handover —
-// its catch-up then goes to a channel nobody owns. Every app step up to that
-// point is exercised and passes; un-fixme once the SDK keeps the handover
-// reachable.
-test.fixme('a recovered secret with a live replica is joined rather than restored', async ({ page, browser, pageErrors }) => {
+test('a recovered secret with a live replica is joined rather than restored', async ({ page, browser, pageErrors }) => {
   test.setTimeout(480_000)
 
   const oldDevice = uniqueReplicaName('Alice')

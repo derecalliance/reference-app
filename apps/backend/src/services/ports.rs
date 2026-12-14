@@ -65,6 +65,11 @@ pub enum ActorCallError {
     /// The protocol refused the call.
     #[error(transparent)]
     Protocol(derec_library::Error),
+    /// The call succeeded, but the app could not record what it created in
+    /// its own index (see `repositories::protocol_index`), so a restart would
+    /// lose it. Retrying records it.
+    #[error("could not record what the call created: {0}")]
+    Index(String),
 }
 
 /// Why a provisioned actor could not be started.
@@ -74,6 +79,13 @@ pub enum SpawnError {
     SecretId,
     #[error("could not build the protocol instance: {0}")]
     Protocol(#[from] derec_library::Error),
+    /// The actor's protocol stores could not be prepared — on Postgres, its
+    /// schema could not be created or migrated.
+    #[error("could not prepare the protocol stores: {0}")]
+    Stores(String),
+    /// The actor's own instance could not be recorded in the app's index.
+    #[error("could not record the actor's instance: {0}")]
+    Index(String),
 }
 
 /// The backend-run actors: starting and stopping them, and the calls their
@@ -84,7 +96,7 @@ pub trait ActorGateway: Send + Sync {
     ///
     /// Nothing is left running on failure: the instance is built before the
     /// actor starts, so an error means no actor and no inbox.
-    fn spawn(&self, actor: &Actor, settings: &ActorSettings) -> Result<(), SpawnError>;
+    async fn spawn(&self, actor: &Actor, settings: &ActorSettings) -> Result<(), SpawnError>;
 
     /// Stop a provisioned actor for good and take its inbox away, ahead of its
     /// data being erased. A browser actor only loses its inbox entry.

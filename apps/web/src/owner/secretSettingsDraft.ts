@@ -7,7 +7,6 @@ import type { SecretConfig } from '../types'
 import {
   DEFAULT_RETAINED_VERSIONS,
   publishPolicyProblems,
-  type HelperRetention,
   type ProofCleanup,
   type PublishPolicy,
 } from './publishPolicy'
@@ -16,8 +15,7 @@ import { scheduleProblem, type ScheduleUnit, type VerificationSchedule } from '.
 /** A verification schedule as the tab edits it — `since` is the runtime's. */
 export type ScheduleChoice = Pick<VerificationSchedule, 'every' | 'unit'>
 
-export type RetentionMode = HelperRetention['mode']
-export type CleanupChoice = 'manual' | 'retention' | 'lastN'
+export type CleanupChoice = 'manual' | 'lastN'
 
 /**
  * Everything the Settings tab edits, as the form holds it: numbers as the text
@@ -26,7 +24,6 @@ export type CleanupChoice = 'manual' | 'retention' | 'lastN'
 export interface SecretSettingsDraft {
   protocol: SecretConfig
   timeoutText: string
-  retentionMode: RetentionMode
   cleanup: CleanupChoice
   cleanupN: string
   verifyAuto: boolean
@@ -55,13 +52,8 @@ export function draftOf(values: SecretSettingsValues): SecretSettingsDraft {
   return {
     protocol,
     timeoutText: String(protocol.protocolTimeoutSecs),
-    retentionMode: policy.helperRetention.mode,
-    cleanup: policy.proofCleanup.mode === 'manual' ? 'manual' : policy.proofCleanup.criterion,
-    cleanupN: String(
-      policy.proofCleanup.mode === 'auto' && policy.proofCleanup.criterion === 'lastN'
-        ? policy.proofCleanup.n
-        : DEFAULT_RETAINED_VERSIONS,
-    ),
+    cleanup: policy.proofCleanup.mode === 'manual' ? 'manual' : 'lastN',
+    cleanupN: String(policy.proofCleanup.mode === 'auto' ? policy.proofCleanup.n : DEFAULT_RETAINED_VERSIONS),
     verifyAuto: schedule !== null,
     verifyEvery: String(schedule?.every ?? 1),
     verifyUnit: schedule?.unit ?? 'days',
@@ -74,14 +66,10 @@ export function draftOf(values: SecretSettingsValues): SecretSettingsDraft {
  */
 export function valuesOf(draft: SecretSettingsDraft, policy: PublishPolicy): SecretSettingsValues {
   const proofCleanup: ProofCleanup =
-    draft.cleanup === 'manual'
-      ? { mode: 'manual' }
-      : draft.cleanup === 'retention'
-        ? { mode: 'auto', criterion: 'retention' }
-        : { mode: 'auto', criterion: 'lastN', n: Number(draft.cleanupN) }
+    draft.cleanup === 'manual' ? { mode: 'manual' } : { mode: 'auto', criterion: 'lastN', n: Number(draft.cleanupN) }
   return {
     protocol: { ...draft.protocol, protocolTimeoutSecs: parseWholeNumber(draft.timeoutText) },
-    policy: { ...policy, helperRetention: { mode: draft.retentionMode }, proofCleanup },
+    policy: { ...policy, proofCleanup },
     schedule: draft.verifyAuto ? { every: Number(draft.verifyEvery), unit: draft.verifyUnit } : null,
   }
 }

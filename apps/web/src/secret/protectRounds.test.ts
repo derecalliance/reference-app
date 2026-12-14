@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { toBase64Url } from '../derecApi'
 import { PROTECT_ROUND_BACKSTOP_MS } from '../owner/protocol'
+import type { PublishPolicy } from '../owner/publishPolicy'
 import { makeStateStore } from '../stores'
 import type { PairedParticipant, ItemBag, Item, Secret } from '../types'
 import { SecretRuntime } from './runtime'
@@ -218,9 +219,9 @@ describe('the version an unpair or a replica removal publishes', () => {
   }
 
   /**
-   * A runtime whose fake library answers each flow as SDK 0.0.10 does: an
-   * unpair with `onUnpair`, a replica removal with nothing, and a publish with
-   * v2 sent to the three helpers that remain.
+   * A runtime whose fake library answers an unpair with `onUnpair`, a replica
+   * removal with nothing, and a publish with v2 sent to the three helpers that
+   * remain.
    */
   function libraryRuntime(onUnpair: () => DeRecEvent[], overrides: Partial<Secret> = {}) {
     const { r, d } = runtime({ participants: [helper(1), helper(2), helper(3), shareHolder], ...overrides })
@@ -244,66 +245,47 @@ describe('the version an unpair or a replica removal publishes', () => {
       return params.secrets ? [params.secrets.map(s => s.name)] : []
     })
 
-  it('publishes the current items to the helpers that remain once an unacknowledged unpair completes', async () => {
-    const { r, start } = libraryRuntime(() => [event({ type: 'Unpaired', channel_id: '904' })])
+  // SDK 1.0 publishes the next version itself when an unpaired helper held a
+  // share, and `start(UnpairReplica)` publishes the roster without the member
+  // in the same call. A publish from the app as well would spend a version.
+  it('leaves the publish after an unacknowledged unpair to the library', async () => {
+    const { r, start } = libraryRuntime(() => [event({ type: 'Unpaired', channel_id: '904', acknowledged: false })])
 
     await expect(r.unpair('904', 'Helper 4', 'h4')).resolves.toEqual({ dispatched: true })
 
-    expect(published(start)).toEqual([['S1']])
-    expect(r.roundInProgressReason()).toMatch(/v2 is still being published/)
+    expect(published(start)).toEqual([])
   })
 
-  it('publishes when an acknowledged unpair completes later, on a tick', async () => {
+  it('publishes nothing itself when an acknowledged unpair completes later, on a tick', async () => {
     const { r, start } = libraryRuntime(() => [])
     stubInstance(r, {
       start,
-      tick: async () => [event({ type: 'Unpaired', channel_id: '904' })],
+      tick: async () => [event({ type: 'Unpaired', channel_id: '904', acknowledged: true })],
       removeExpiredChannels: async () => [],
     })
 
     await r.unpair('904', 'Helper 4', 'h4')
-    expect(published(start)).toEqual([])
-
     dropHelperChannel('904')
     await r.tickOnce()
 
-    expect(published(start)).toEqual([['S1']])
-  })
-
-  it('publishes nothing for a helper that held no share', async () => {
-    const { r, start } = libraryRuntime(() => [event({ type: 'Unpaired', channel_id: '904' })], {
-      participants: [helper(1), helper(2), helper(3), helper(4)],
-    })
-
-    await r.unpair('904', 'Helper 4', 'h4')
-
     expect(published(start)).toEqual([])
   })
 
-  it('publishes nothing, and says so, when the helpers that remain fall below the threshold', async () => {
-    const { r, d, start } = libraryRuntime(() => [event({ type: 'Unpaired', channel_id: '904' })])
-    r.setThreshold({ mode: 'fixed', value: 4 })
-
-    await r.unpair('904', 'Helper 4', 'h4')
-
-    expect(published(start)).toEqual([])
-    expect(d.notify.info).toHaveBeenCalledWith(expect.stringMatching(/3 subshare\(s\), below the threshold of 4/))
-  })
-
-  it('publishes the roster without the removed replica member as the next version', async () => {
+  it('removes a replica member in one call, without a publish of its own', async () => {
     const { r, start } = libraryRuntime(() => [])
 
-    await expect(r.evictReplica('7')).resolves.toBe('published')
+    await r.evictReplica('7')
 
-    expect(published(start)).toEqual([['S1']])
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(published(start)).toEqual([])
   })
 
-  it('only announces a replica removal when the secret holds no items to carry the roster', async () => {
+  it('removes a replica member from a secret that holds no items', async () => {
     const { r, start } = libraryRuntime(() => [], { itemBag: undefined })
 
-    await expect(r.evictReplica('7')).resolves.toBe('announced')
+    await r.evictReplica('7')
 
-    expect(published(start)).toEqual([])
+    expect(start).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -577,7 +559,6 @@ describe('the publish policy (owner settings)', () => {
     r.updatePublishPolicy({
       defaultThreshold: 3,
       defaultWeights: {},
-      helperRetention: { mode: 'latestCommitted' },
       proofCleanup: { mode: 'manual' },
     })
 
@@ -600,47 +581,6 @@ describe('default helper weights', () => {
   })
 })
 
-describe('the earlier version helpers keep, chosen at publish', () => {
-  /** A runtime whose fake `start` asks for the `keepVersion` as the library does, mid-call. */
-  function asking(overrides: Partial<Secret> = {}) {
-    const harness = runtime(overrides)
-    const asked: number[] = []
-    const keepVersion = (harness.r as unknown as { keepVersion: (s: string, v: number) => number }).keepVersion
-    const inner = harness.start.getMockImplementation()
-    harness.start.mockImplementation(async () => {
-      const events = await inner!()
-      const version = (events[0] as { version: number }).version
-      asked.push(keepVersion('42', version))
-      return events
-    })
-    return { ...harness, asked }
-  }
-
-  const selectPolicy = {
-    defaultThreshold: 2,
-    defaultWeights: {},
-    helperRetention: { mode: 'select' as const },
-    proofCleanup: { mode: 'manual' as const },
-  }
-
-  it('sends exactly the version the owner picked for that publish', async () => {
-    const { r, asked } = asking({ publishPolicy: selectPolicy })
-
-    await r.addItem('S2', 'two', { keep: 0 })
-
-    expect(asked).toEqual([0])
-  })
-
-  it('keeps the newest committed version for a round with no pick, in select mode', async () => {
-    const { r, asked } = asking({ publishPolicy: selectPolicy })
-
-    await r.protect([s1])
-
-    expect(asked).toEqual([1])
-  })
-
-})
-
 describe('the threshold and weights set on the Channels tab', () => {
   /** A paired helper channel in the library's own store, as it records one. */
   function seedHelperChannel(channelId: string) {
@@ -657,7 +597,7 @@ describe('the threshold and weights set on the Channels tab', () => {
     r.setThreshold({ mode: 'fixed', value: 3 })
     r.setDefaultWeight('901', 2)
 
-    await r.addItem('S2', 'two', { keep: null })
+    await r.addItem('S2', 'two')
 
     const params = (start.mock.calls[0] as unknown[])[1] as { weights: Map<string, number>; threshold: number }
     expect([...params.weights]).toEqual([['901', 2]])
@@ -670,7 +610,7 @@ describe('the threshold and weights set on the Channels tab', () => {
     r.setThreshold({ mode: 'percent', percent: 60 })
     r.setDefaultWeight('901', 2)
 
-    await r.addItem('S2', 'two', { keep: null })
+    await r.addItem('S2', 'two')
 
     // 2 + 1 + 1 + 1 = 5 subshares; 60% of 5 is 3.
     const params = (start.mock.calls[0] as unknown[])[1] as { threshold: number }
@@ -692,7 +632,7 @@ describe('republish', () => {
     const { r, start } = runtime()
     r.setThreshold({ mode: 'fixed', value: 3 })
 
-    const round = await r.republish({ keep: null })
+    const round = await r.republish()
 
     expect(round?.threshold).toBe(3)
     const params = (start.mock.calls[0] as unknown[])[1] as { secrets: unknown[] }
@@ -701,17 +641,13 @@ describe('republish', () => {
 })
 
 describe('publishContext', () => {
-  it('gives the dialogs the policy, the committed versions newest first, and what the default rule keeps', async () => {
-    const { r } = runtime({
-      itemBag: { ...bagAt(3, [s1]), previousVersions: [bagAt(2, [s1]).currentVersion, bagAt(1, [s1]).currentVersion] },
-      publishPolicy: { defaultThreshold: 2, defaultWeights: {}, helperRetention: { mode: 'latestCommitted' }, proofCleanup: { mode: 'manual' } },
+  it('gives the dialogs the policy, without a saved choice of the version helpers keep', async () => {
+    const saved = { defaultThreshold: 2, defaultWeights: {}, helperRetention: { mode: 'select' }, proofCleanup: { mode: 'manual' } }
+    const { r } = runtime({ publishPolicy: saved as unknown as PublishPolicy })
+
+    expect(r.publishContext()).toEqual({
+      policy: { defaultThreshold: 2, defaultWeights: {}, proofCleanup: { mode: 'manual' } },
     })
-
-    const context = r.publishContext()
-
-    expect(context.committedVersions).toEqual([3, 2, 1])
-    expect(context.preview).toEqual({ kept: 3, dropped: [2, 1] })
-    expect(context.policy.helperRetention).toEqual({ mode: 'latestCommitted' })
   })
 })
 
@@ -775,13 +711,13 @@ describe('periodic verification', () => {
     expect(result?.passed).toBe(true)
     expect(r.state().secret.pendingAutoVerification).toBeUndefined()
     expect(r.state().secret.lastAutoVerification).toMatchObject({ version: 1, passed: true, at: 70_000 })
-    expect(r.state().secret.notifications?.map(n => [n.severity, n.title])).toEqual([
-      ['info', 'Automatic verification of v1 passed'],
-      ['info', 'Automatic verification of v1 started'],
+    // The stubbed run sent no challenge, so the result is the run's only row.
+    expect(r.state().secret.activity?.map(a => [a.status, a.alert?.severity, a.title])).toEqual([
+      ['done', 'info', 'Automatic verification of v1 passed'],
     ])
   })
 
-  it('raises a critical notification and an alert when a helper does not prove its share', async () => {
+  it('raises a critical alert on its activity, and a toast, when a helper does not prove its share', async () => {
     const held = { ...bagAt(1, [s1]), currentVersion: { ...bagAt(1, [s1]).currentVersion, participantIds: ['h1', 'h2'] } }
     const { r, d } = runtime({ itemBag: held })
     d.notify.alert = vi.fn()
@@ -795,8 +731,12 @@ describe('periodic verification', () => {
     expect(result?.summary).toContain('Helper 1 did not answer')
     expect(result?.summary).toContain('Helper 2 could not be reached')
     expect(d.notify.alert).toHaveBeenCalledWith(expect.stringContaining('Automatic verification of v1 failed'))
-    const [latest] = r.state().secret.notifications ?? []
-    expect(latest).toMatchObject({ severity: 'critical', read: false, title: 'Automatic verification of v1 failed' })
+    const [latest] = r.state().secret.activity ?? []
+    expect(latest).toMatchObject({
+      status: 'attention',
+      title: 'Automatic verification of v1 failed',
+      alert: { severity: 'critical', read: false },
+    })
   })
 
   it('reports a silent helper at the report deadline, while its challenge stays open', async () => {
@@ -830,7 +770,7 @@ describe('periodic verification', () => {
 
     expect(r.state().secret.lastAutoVerification).toMatchObject({ passed: false, summary: 'It could not start: No participant confirmed v1' })
     expect(d.notify.alert).toHaveBeenCalled()
-    expect(r.state().secret.notifications?.[0].severity).toBe('critical')
+    expect(r.state().secret.activity?.[0].alert?.severity).toBe('critical')
   })
 
   it('skips a version restored from recovery, which cannot be verified', async () => {

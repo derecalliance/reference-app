@@ -36,12 +36,12 @@ function Choice({
 }
 
 /**
- * How this secret publishes and verifies: which earlier version helpers keep,
- * when old verification copies are deleted, and how often shares are verified
- * on their own. They apply from the next publish or check.
+ * How this secret publishes and verifies: when old verification copies are
+ * deleted, and how often shares are verified on their own. They apply from the
+ * next publish or check.
  */
 export function PublishingSettingsSections({ draft, problems, onChange }: PublishingSettingsSectionsProps) {
-  const { retentionMode, cleanup } = draft
+  const { cleanup } = draft
 
   return (
     <>
@@ -49,23 +49,9 @@ export function PublishingSettingsSections({ draft, problems, onChange }: Publis
         <legend className="form-label">Earlier version helpers keep</legend>
         <p className="empty-hint">
           Helpers hold at most the version being published and one earlier version, and drop the rest.
+          The DeRec library chooses which earlier version helpers keep: the newest one whose publish did
+          not fall short of its threshold, or whose outcome this device never saw.
         </p>
-        <Choice
-          id="vs-retention-latest"
-          name="vs-retention"
-          checked={retentionMode === 'latestCommitted'}
-          label="The newest committed version"
-          hint="What recovery falls back to if a publish does not reach its threshold."
-          onSelect={() => onChange({ retentionMode: 'latestCommitted' })}
-        />
-        <Choice
-          id="vs-retention-select"
-          name="vs-retention"
-          checked={retentionMode === 'select'}
-          label="Choose at each publish"
-          hint="Each publish asks which version to keep, or none. Publishes the library starts on its own keep the newest committed version."
-          onSelect={() => onChange({ retentionMode: 'select' })}
-        />
       </fieldset>
 
       <fieldset className="form-field">
@@ -73,62 +59,39 @@ export function PublishingSettingsSections({ draft, problems, onChange }: Publis
         <p className="empty-hint">
           The copies this device keeps of what each helper holds, used only to verify. Deleting one never
           affects recovery; that version just can no longer be verified from here. The latest version’s
-          copies are always kept.
+          copies are always kept, and as each helper confirms a new version the library deletes the copies
+          of the versions that helper dropped.
         </p>
         <Choice
           id="vs-cleanup-manual"
           name="vs-cleanup"
           checked={cleanup === 'manual'}
           label="Manually"
-          hint="Nothing is deleted on its own; delete them from the Verification Copies tab."
+          hint="Nothing else is deleted on its own; delete them from the Verification Copies tab."
           onSelect={() => onChange({ cleanup: 'manual' })}
         />
         <Choice
           id="vs-cleanup-auto"
           name="vs-cleanup"
           checked={cleanup !== 'manual'}
-          label="Automatically"
-          hint="After each new version, delete what the rule below no longer keeps."
-          onSelect={() => onChange({ cleanup: cleanup === 'manual' ? 'retention' : cleanup })}
+          label="Keep the last N versions"
+          hint="After each new version, delete the copies of every version but the N newest."
+          onSelect={() => onChange({ cleanup: 'lastN' })}
         />
         {cleanup !== 'manual' && (
           <div className="nested-choices">
-            <Choice
-              id="vs-cleanup-retention"
-              name="vs-cleanup-criterion"
-              checked={cleanup === 'retention'}
-              label="Follow what helpers keep"
-              hint={
-                retentionMode === 'select'
-                  ? 'Keep only the version you chose at the latest publish; when that choice is not known, every copy is kept.'
-                  : 'Keep only the version helpers were told to keep.'
-              }
-              onSelect={() => onChange({ cleanup: 'retention' })}
+            <input
+              id="vs-cleanup-n"
+              className="full-input settings-number-input"
+              type="number"
+              min={1}
+              step={1}
+              aria-label="Verification copies to keep"
+              value={draft.cleanupN}
+              onChange={e => onChange({ cleanupN: e.target.value })}
+              aria-invalid={problems.cleanupN !== undefined}
             />
-            <Choice
-              id="vs-cleanup-lastN"
-              name="vs-cleanup-criterion"
-              checked={cleanup === 'lastN'}
-              label="Keep the last N versions"
-              hint="Independent of what helpers keep."
-              onSelect={() => onChange({ cleanup: 'lastN' })}
-            />
-            {cleanup === 'lastN' && (
-              <>
-                <input
-                  id="vs-cleanup-n"
-                  className="full-input settings-number-input"
-                  type="number"
-                  min={1}
-                  step={1}
-                  aria-label="Verification copies to keep"
-                  value={draft.cleanupN}
-                  onChange={e => onChange({ cleanupN: e.target.value })}
-                  aria-invalid={problems.cleanupN !== undefined}
-                />
-                {problems.cleanupN && <p className="field-error">{problems.cleanupN}</p>}
-              </>
-            )}
+            {problems.cleanupN && <p className="field-error">{problems.cleanupN}</p>}
           </div>
         )}
       </fieldset>

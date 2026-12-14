@@ -88,6 +88,7 @@ async fn spawn_helper(state: &Arc<Node>, name: &str) -> (Uuid, Addr<ProvisionedA
     state
         .runtime
         .spawn(&actor, &test_settings())
+        .await
         .expect("the actor starts");
 
     let addr = state
@@ -131,7 +132,9 @@ async fn register_source(state: &Arc<Node>) -> Source {
         threshold: 2,
         replica_id: Some(rand::random()),
         http_client: state.http_client.clone(),
-        pool: state.pool.clone(),
+        stores: derec_backend::infrastructure::actors::protocol::ProtocolStores::Sql(
+            state.pool.clone(),
+        ),
         actor_id: actor.id,
         local_delivery: None,
         replay_guard: Default::default(),

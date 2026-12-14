@@ -35,8 +35,8 @@ export interface AppHeaderProps {
   othersWaiting: number
   onShowAll: () => void
   onSwitch: (id: string) => void
-  /** Open a secret's Notifications tab — from the bell — marking `notificationId` read when one was picked. */
-  onOpenNotifications: (localSecretId: string, notificationId: string | null) => void
+  /** Open a secret's Activity tab — from the bell — on `activityId`, marking its alert read, when one was picked. */
+  onOpenActivity: (localSecretId: string, activityId: string | null) => void
   onLeave: () => void
   onReset: () => void
 }
@@ -65,7 +65,7 @@ export function AppHeader({
   othersWaiting,
   onShowAll,
   onSwitch,
-  onOpenNotifications,
+  onOpenActivity,
   onLeave,
   onReset,
 }: AppHeaderProps) {
@@ -92,7 +92,7 @@ export function AppHeader({
             {waitingLabel ?? ''}
           </Box>
           <ThemeToggle />
-          <NotificationBell entries={entries} currentLocalSecretId={secretPageShown ? localSecretId : null} onOpen={onOpenNotifications} />
+          <NotificationBell entries={entries} currentLocalSecretId={secretPageShown ? localSecretId : null} onOpen={onOpenActivity} />
           {entries.length > 0 && (
             <SecretSwitcher entries={entries} currentId={localSecretId} onSelect={onSwitch} />
           )}
@@ -147,7 +147,7 @@ export function AppHeader({
             </button>
           )}
           <ThemeToggle />
-          <NotificationBell entries={entries} currentLocalSecretId={secretPageShown ? localSecretId : null} onOpen={onOpenNotifications} />
+          <NotificationBell entries={entries} currentLocalSecretId={secretPageShown ? localSecretId : null} onOpen={onOpenActivity} />
           {entries.length > 0 && (
             <SecretSwitcher entries={entries} currentId={localSecretId} onSelect={onSwitch} />
           )}

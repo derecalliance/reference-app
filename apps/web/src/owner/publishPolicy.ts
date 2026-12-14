@@ -5,8 +5,7 @@ import type { Secret } from '../types'
 import { DEFAULT_WEIGHT } from './weights'
 
 /**
- * The owner's standing choices for publishing (SDK 0.0.9 made each of these an
- * application decision). Per device: a replica group shares weights and the
+ * The owner's standing choices for publishing. Per device: a replica group shares weights and the
  * threshold through the roster, but not these preferences.
  */
 
@@ -26,23 +25,10 @@ export type ThresholdSetting = { mode: 'percent'; percent: number } | { mode: 'f
 /** The percentage a new secret's threshold starts at. */
 export const DEFAULT_THRESHOLD_PERCENT = 50
 
-/**
- * Which earlier version helpers are told to keep (the protocol's
- * `keepVersion`, SDK 0.0.10): a helper holds at most that one and the version
- * being shared.
- */
-export type HelperRetention =
-  /** The newest committed version. */
-  | { mode: 'latestCommitted' }
-  /** The owner picks the version at each publish. */
-  | { mode: 'select' }
-
 /** When this device deletes its old verification copies. */
 export type ProofCleanup =
   /** Never automatically; the owner cleans up from the Verification Copies tab. */
   | { mode: 'manual' }
-  /** After each version: keep only the versions helpers were told to keep. */
-  | { mode: 'auto'; criterion: 'retention' }
   /** After each version: keep only the N newest. */
   | { mode: 'auto'; criterion: 'lastN'; n: number }
 
@@ -69,30 +55,35 @@ export interface PublishPolicy {
    * Channels tab; absent falls back to the weight the library last published.
    */
   defaultWeights: Record<string, number>
-  helperRetention: HelperRetention
   proofCleanup: ProofCleanup
 }
 
 /**
  * The secret's policy, or today's behaviour for a secret saved before it existed.
  *
- * A policy saved before SDK 0.0.10 may say "keep the last N versions"
- * (`{ mode: 'lastN', n }`), which a single `keepVersion` cannot express; it
- * reads as "keep the newest committed version", the closest rule left.
+ * Earlier builds also saved which earlier version helpers keep
+ * (`helperRetention`). From SDK 1.0.0-alpha.5 the library chooses that version
+ * by the protocol's rule, so the saved choice is dropped, and a cleanup that
+ * followed it ("keep only the versions helpers were told to keep") reads as
+ * manual.
  */
 export function resolvePublishPolicy(secret: Pick<Secret, 'publishPolicy' | 'minParticipants'>): PublishPolicy {
-  const policy = secret.publishPolicy
-  if (!policy) {
+  const saved = secret.publishPolicy as (PublishPolicy & { helperRetention?: unknown }) | undefined
+  if (!saved) {
     return {
       defaultThreshold: secret.minParticipants,
       defaultWeights: {},
-      helperRetention: { mode: 'latestCommitted' },
       proofCleanup: { mode: 'manual' },
     }
   }
-  return policy.helperRetention.mode === 'select'
-    ? policy
-    : { ...policy, helperRetention: { mode: 'latestCommitted' } }
+  const policy = { ...saved, proofCleanup: readProofCleanup(saved.proofCleanup) }
+  delete policy.helperRetention
+  return policy
+}
+
+/** A saved cleanup setting, with any criterion no longer offered read as manual. */
+function readProofCleanup(saved: ProofCleanup | undefined): ProofCleanup {
+  return saved?.mode === 'auto' && saved.criterion === 'lastN' ? saved : { mode: 'manual' }
 }
 
 /**
@@ -122,7 +113,6 @@ export function newSecretPublishPolicy(fixedThreshold: number): PublishPolicy {
     thresholdPercent: DEFAULT_THRESHOLD_PERCENT,
     defaultThreshold: fixedThreshold,
     defaultWeights: {},
-    helperRetention: { mode: 'latestCommitted' },
     proofCleanup: { mode: 'manual' },
   }
 }

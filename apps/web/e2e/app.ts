@@ -730,7 +730,7 @@ export function replicaMemberRows(page: Page) {
 /** The count badge on a dashboard tab. */
 export async function tabCount(
   page: Page,
-  name: 'Channels' | 'Replicas' | 'Items' | 'Verification Copies' | 'Shares' | 'Recovery' | 'Notifications',
+  name: 'Channels' | 'Replicas' | 'Items' | 'Verification Copies' | 'Shares' | 'Recovery' | 'Activity',
 ): Promise<number> {
   const text = await page.getByRole('tab', { name: new RegExp(`^${name}`) }).innerText()
   return Number(text.replace(/\D+/g, '') || '0')
@@ -739,7 +739,7 @@ export async function tabCount(
 /** Switch the owner dashboard to one of its tabs. */
 export async function openTab(
   page: Page,
-  name: 'Channels' | 'Replicas' | 'Items' | 'Verification Copies' | 'Shares' | 'Recovery' | 'Notifications' | 'Settings',
+  name: 'Channels' | 'Replicas' | 'Items' | 'Verification Copies' | 'Shares' | 'Recovery' | 'Activity' | 'Settings',
 ): Promise<void> {
   await page.getByRole('tab', { name: new RegExp(`^${name}`) }).click()
 }

@@ -4,19 +4,16 @@
 import type { ProofVersionUsage } from '../stores'
 
 /**
- * Which of an owner's verification copies to delete (SDK 0.0.9 leaves this to
- * the application on a replica, and lets it go further on the publishing
- * device). Deleting a copy never affects recovery; that version just can no
- * longer be verified from this device.
+ * Which of an owner's verification copies to delete. The library prunes them
+ * on the publishing device as helpers confirm, and never on a replica;
+ * deleting more is the application's choice. Deleting a copy never affects
+ * recovery; that version just can no longer be verified from this device.
  */
-export type CleanupCriterion =
-  /**
-   * Keep only the version the latest round told helpers to keep (`0`: none
-   * beside the latest); `null`, when that is not known, keeps all.
-   */
-  | { kind: 'retention'; keep: number | null }
+export interface CleanupCriterion {
+  kind: 'lastN'
   /** Keep only the N newest versions. */
-  | { kind: 'lastN'; n: number }
+  n: number
+}
 
 /** What must survive whatever the criterion says. */
 export interface CleanupFloor {
@@ -33,13 +30,7 @@ export function cleanupCandidates(
   criterion: CleanupCriterion,
 ): number[] {
   const versions = usage.map(u => u.version).sort((a, b) => b - a)
-  let kept: Set<number>
-  if (criterion.kind === 'retention') {
-    if (criterion.keep === null) return []
-    kept = new Set([criterion.keep])
-  } else {
-    kept = new Set(versions.slice(0, criterion.n))
-  }
+  const kept = new Set(versions.slice(0, criterion.n))
   kept.add(floor.latest)
   for (const v of floor.open) kept.add(v)
   return versions.filter(v => !kept.has(v))

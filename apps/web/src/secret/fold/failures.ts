@@ -16,7 +16,7 @@ const STATUS_NAMES = new Map<number, string>(
   Object.entries(StatusEnum).flatMap(([name, value]) => (typeof value === 'number' ? [[value, name]] : [])),
 )
 
-function statusName(status: number): string {
+export function statusName(status: number): string {
   return STATUS_NAMES.get(status) ?? `status ${status}`
 }
 

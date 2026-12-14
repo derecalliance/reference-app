@@ -26,15 +26,20 @@ describe('parseHash', () => {
     expect(parseHash('#/secret/abc')).toEqual({ kind: 'secret', id: 'abc' })
   })
 
-  it('reads a secret opened on its Notifications tab', () => {
-    expect(parseHash('#/secret/abc/notifications')).toEqual({ kind: 'secret', id: 'abc', tab: 'notifications' })
+  it('reads a secret opened on its Activity tab, and on one of its rows', () => {
+    expect(parseHash('#/secret/abc/activity')).toEqual({ kind: 'secret', id: 'abc', tab: 'activity' })
+    expect(parseHash('#/secret/abc/activity/r1')).toEqual({ kind: 'secret', id: 'abc', tab: 'activity', activityId: 'r1' })
+  })
+
+  it('reads a link to the Notifications tab, from before it became Activity', () => {
+    expect(parseHash('#/secret/abc/notifications')).toEqual({ kind: 'secret', id: 'abc', tab: 'activity' })
   })
 
   it('decodes an escaped id', () => {
     expect(parseHash('#/secret/a%20b')).toEqual({ kind: 'secret', id: 'a b' })
   })
 
-  it.each(['#/foo', '#/secret/', '#/secret', '#/new/elsewhere', '#secret/x', '#/secret/a/b'])(
+  it.each(['#/foo', '#/secret/', '#/secret', '#/new/elsewhere', '#secret/x', '#/secret/a/b', '#/secret/a/activity/x/y'])(
     'falls back to the list for %j rather than a blank page',
     hash => {
       expect(parseHash(hash)).toEqual({ kind: 'list' })
@@ -49,7 +54,8 @@ describe('formatRoute', () => {
     { kind: 'new', flow: 'claim' },
     { kind: 'secret', id: 'abc-123' },
     { kind: 'secret', id: 'a b/c' },
-    { kind: 'secret', id: 'abc', tab: 'notifications' },
+    { kind: 'secret', id: 'abc', tab: 'activity' },
+    { kind: 'secret', id: 'abc', tab: 'activity', activityId: 'a b' },
   ]
 
   it.each(routes)('round-trips %j', route => {
@@ -60,6 +66,7 @@ describe('formatRoute', () => {
     expect(formatRoute({ kind: 'list' })).toBe('#/')
     expect(formatRoute({ kind: 'new', flow: 'setup' })).toBe('#/new')
     expect(formatRoute({ kind: 'secret', id: 'abc' })).toBe('#/secret/abc')
-    expect(formatRoute({ kind: 'secret', id: 'abc', tab: 'notifications' })).toBe('#/secret/abc/notifications')
+    expect(formatRoute({ kind: 'secret', id: 'abc', tab: 'activity' })).toBe('#/secret/abc/activity')
+    expect(formatRoute({ kind: 'secret', id: 'abc', tab: 'activity', activityId: 'r1' })).toBe('#/secret/abc/activity/r1')
   })
 })

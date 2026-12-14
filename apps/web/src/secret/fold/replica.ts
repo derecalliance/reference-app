@@ -244,13 +244,13 @@ export const replicaHandlers = {
       role: 'owner',
       flow: 'sharing',
       step: 'ReplicaSyncFailed',
-      description: `Could not deliver v${event.version} to replica ${event.replica_id}: ${event.reason}`,
-      payload: { replicaId: event.replica_id, version: event.version, reason: event.reason },
+      description: `Could not deliver v${event.version} to replica ${event.replica_id}: ${event.error}`,
+      payload: { replicaId: event.replica_id, version: event.version, reason: event.reason, error: event.error },
     })
     // Not retried on its own: say so where it is seen, with the way to retry.
     ctx.notify.error(
       `v${event.version} was not delivered to a replica — it stays behind until it is reachable and you use Sync now`,
-      event.reason,
+      event.error,
       { replicaId: event.replica_id, version: event.version },
     )
     return current

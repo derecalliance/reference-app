@@ -1,6 +1,6 @@
 # Verification
 
-Checking that helpers still hold the shares they confirmed, what each verification state means, whether a version is recoverable, periodic verification and notifications.
+Checking that helpers still hold the shares they confirmed, what each verification state means, whether a version is recoverable, periodic verification and its alerts.
 
 ## Verify Shares
 
@@ -41,15 +41,13 @@ Every run tells you how it went:
 
 - **Started**: a toast, *Automatic verification of vN started: K helpers challenged*.
 - **Passed**: every challenged helper proved its share. A toast says so, with whether the version is recoverable.
-- **Failed**: a helper rejected the challenge, sent an invalid proof, could not be reached, or did not answer in time, or the run could not start. A red toast stays until you dismiss it, and a **critical** notification rings the bell in the header until you read it.
+- **Failed**: a helper rejected the challenge, sent an invalid proof, could not be reached, or did not answer in time, or the run could not start. A red toast stays until you dismiss it, and a **critical** alert rings the bell in the header until you read it.
 
 "In time" is the protocol timeout, capped at the schedule's interval. A helper that answers later is still recorded on the version; the run had already been reported. The Items card shows *Last automatic check of vN: passed / failed* with the same summary.
 
-## Notifications
+## On the Activity tab
 
-The bell in the header counts unread notifications across every secret in this tab. While one is **critical** it turns red and rings; with reduced motion turned on, only the badge changes. Its menu lists the latest ones by secret. Picking one opens that secret's **Notifications** tab and marks it read; dismissing a toast does not.
-
-The **Notifications** tab lists the secret's notifications newest first, filters to *Unread* or *Critical*, marks one or all read, and links to the tab a notification is about. It records automatic verification runs and any helper whose proof fails verification. A secret keeps its latest 200, and read ones are dropped first.
+Every verification, by hand or scheduled, is one row on the secret's **Activity** tab: *Verifying vN* while challenges are out, with each helper's answer as it lands, then *vN verified* or *Verification of vN found problems*. An invalid proof raises a **critical** alert at once, without waiting for the other helpers. A challenge nobody answers is closed as *no answer* when its 24-hour window runs out. See *Inspect and Console → Activity and alerts*.
 
 ## When Verify Shares is unavailable
 

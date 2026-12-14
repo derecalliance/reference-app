@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 DeRec Alliance. All rights reserved.
 
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getOrCreateReplicaId, readReplicaId, resetReplicaId } from './replicaIdentity'
 import { clearNamespace } from './stores'
 
@@ -24,6 +24,30 @@ describe('replicaIdentity', () => {
 
     expect(id).toBeGreaterThanOrEqual(0n)
     expect(id).toBeLessThan(2n ** 64n)
+  })
+
+  /** `0` is the protocol's absent replica id: the SDK refuses to build with it. */
+  describe('never the reserved id 0', () => {
+    afterEach(() => vi.restoreAllMocks())
+
+    it('mints again when the random draw is 0', () => {
+      let draws = 0
+      vi.spyOn(crypto, 'getRandomValues').mockImplementation(<T extends ArrayBufferView | null>(array: T): T => {
+        ;(array as unknown as BigUint64Array)[0] = draws++ === 0 ? 0n : 7n
+        return array
+      })
+
+      expect(getOrCreateReplicaId(OWNER)).toBe(7n)
+    })
+
+    it('replaces a stored 0 with a fresh id', () => {
+      localStorage.setItem(`derec:replica-id:${OWNER}`, '0')
+
+      const id = getOrCreateReplicaId(OWNER)
+
+      expect(id).not.toBe(0n)
+      expect(readReplicaId(OWNER)).toBe(id)
+    })
   })
 
   it('gives each owner its own identity', () => {

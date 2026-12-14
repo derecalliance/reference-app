@@ -5,7 +5,6 @@ import type { DeRecEvent } from '@derec-alliance/web'
 
 import type { ProtocolInstance } from '../../owner/protocol'
 import type { RestoreFailure } from '../../replicaFlows'
-import type { KeepVersionSource } from '../../stores'
 import type { Secret } from '../../types'
 import type { SecretLogger, SecretNotifier } from '../types'
 
@@ -33,12 +32,6 @@ export interface CommandContext {
    * both rebuild state under the recovered `secret_id` in a fresh instance.
    */
   adoptInstance(instance: ProtocolInstance): void
-  /**
-   * The secret's retention policy, for every instance a command builds — see
-   * `secret/keepVersion.ts`. Read from the record at the moment a round asks,
-   * so an instance built mid-restore answers for the record it ends up under.
-   */
-  readonly keepVersion: KeepVersionSource
 }
 
 /** Adoption can also block the secret. */

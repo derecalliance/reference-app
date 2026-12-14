@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use derec_library::protocol::{DeRecTransport, TransportFuture};
+use derec_library::protocol::{DeRecTransport, TransportError, TransportFuture};
 use derec_proto::TransportProtocol;
 use prost::Message as _;
 use uuid::Uuid;
@@ -253,7 +253,7 @@ impl DeRecTransport for CompositeTransport {
                     offered,
                     "transport: no endpoint on a protocol this node dials"
                 );
-                return Err(derec_library::Error::TransportSendFailed);
+                return Err(TransportError::SendFailed);
             }
 
             for (leg, uri) in &plan {
@@ -283,7 +283,7 @@ impl DeRecTransport for CompositeTransport {
             }
 
             tracing::error!(attempted = plan.len(), "transport: every endpoint failed");
-            Err(derec_library::Error::TransportSendFailed)
+            Err(TransportError::SendFailed)
         })
     }
 }

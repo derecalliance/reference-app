@@ -33,7 +33,7 @@ function entry(overrides: Partial<SecretEntry> = {}): SecretEntry {
     bagVersion: 3,
     replicaCount: 1,
     attention: 0,
-    notifications: [],
+    activity: [],
     ...overrides,
   }
 }

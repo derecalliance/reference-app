@@ -32,7 +32,8 @@ pub struct EnvelopeMeta {
 /// copy delivered again, or back to the actor, is recognised and dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeenEnvelope {
-    /// The SDK's `message_id`: a SHA-256 of the encrypted message.
+    /// SHA-256 of the envelope's encrypted payload (the SDK's
+    /// `encrypted_payload`), the part a copy cannot change.
     pub id: [u8; 32],
     /// Unix seconds after which a copy can no longer be processed anyway.
     pub expires_at: u64,

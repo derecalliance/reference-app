@@ -45,7 +45,7 @@ fn config(pool: sqlx::AnyPool, actor_id: uuid::Uuid) -> ProtocolConfig {
         threshold: 2,
         replica_id: Some(0xAB),
         http_client: reqwest::Client::new(),
-        pool,
+        stores: derec_backend::infrastructure::actors::protocol::ProtocolStores::Sql(pool),
         actor_id,
         local_delivery: None,
         replay_guard: Default::default(),
@@ -96,10 +96,11 @@ async fn spawn(
 fn helper_channel() -> HelperChannel {
     HelperChannel {
         channel_id: ChannelId(CHANNEL_ID),
-        transports: vec![derec_proto::TransportProtocol {
+        transports: derec_proto::TransportProtocol {
             uri: "https://example.test/derec/helper".to_owned(),
             protocol: derec_proto::Protocol::Https as i32,
-        }],
+        }
+        .into(),
         communication_info: HashMap::from([("name".to_owned(), "Bob".to_owned())]),
         // This actor is the helper, so the peer is the owner.
         peer_role: derec_proto::SenderKind::Owner,

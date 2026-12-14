@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::models::{
     Actor, ActorSettings, ChannelSummary, ContactRequest, Event, EventSnapshot, HelperFault,
     InboxKind, Listener, NewEvent, OwnTarget, PlannedRegistration, Role, Route, Side, Tier,
-    Transport, UnpairAck, UnpairedContact,
+    Transport, UnpairAck,
 };
 use crate::repositories::actors::{ActorRepository, RegistrationPlan};
 use crate::repositories::browser_contacts::BrowserContactRepository;
@@ -316,10 +316,11 @@ impl MailboxRepository for FakeMailboxes {
 pub fn helper_record(channel_id: u64, status: ChannelStatus, created_at: u64) -> HelperChannel {
     HelperChannel {
         channel_id: ChannelId(channel_id),
-        transports: vec![derec_proto::TransportProtocol {
+        transports: derec_proto::TransportProtocol {
             uri: "http://peer/derec/x".to_owned(),
             protocol: derec_proto::Protocol::Https as i32,
-        }],
+        }
+        .into(),
         communication_info: HashMap::new(),
         peer_role: derec_proto::SenderKind::Owner,
         status,
@@ -387,14 +388,6 @@ impl ProtocolRecordRepository for FakeProtocolRecords {
         Ok(lock(&self.shared_keys)
             .get(&(*actor_id, secret_id, channel_id))
             .copied())
-    }
-
-    async fn unpaired_contacts(&self, _: &Uuid, _: i64) -> Result<Vec<UnpairedContact>> {
-        Ok(Vec::new())
-    }
-
-    async fn instance_secret_ids(&self, _: &Uuid) -> Result<Vec<u64>> {
-        Ok(Vec::new())
     }
 }
 
@@ -501,7 +494,7 @@ impl FakeGateway {
 
 #[async_trait]
 impl ActorGateway for FakeGateway {
-    fn spawn(&self, actor: &Actor, _: &ActorSettings) -> std::result::Result<(), SpawnError> {
+    async fn spawn(&self, actor: &Actor, _: &ActorSettings) -> std::result::Result<(), SpawnError> {
         if *lock(&self.failing_spawns) {
             return Err(SpawnError::SecretId);
         }

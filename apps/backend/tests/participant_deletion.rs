@@ -39,10 +39,11 @@ fn seed_rows(actor: &str) -> Vec<(&'static str, String)> {
     let pending = serde_json::to_string(&derec_library::protocol::ChannelRecord::Helper(
         derec_library::protocol::HelperChannel {
             channel_id: derec_library::types::ChannelId(1),
-            transports: vec![derec_proto::TransportProtocol {
+            transports: derec_proto::TransportProtocol {
                 uri: "http://localhost:5000/derec/owner".to_owned(),
                 ..Default::default()
-            }],
+            }
+            .into(),
             communication_info: std::collections::HashMap::new(),
             status: derec_library::protocol::ChannelStatus::Pending,
             created_at: 0,
@@ -87,10 +88,14 @@ fn seed_rows(actor: &str) -> Vec<(&'static str, String)> {
              VALUES ('{actor}', '1', 'c1', 1, '9', 'b')"),
         ),
         (
-            "sharing_rounds",
+            "protocol_instances",
+            format!("INSERT INTO protocol_instances (actor_id, secret_id) VALUES ('{actor}', '1')"),
+        ),
+        (
+            "minted_contacts",
             format!(
-                "INSERT INTO sharing_rounds (actor_id, secret_id, version, committed) \
-             VALUES ('{actor}', '1', 1, 1)"
+                "INSERT INTO minted_contacts (actor_id, secret_id, channel_id, created_at) \
+             VALUES ('{actor}', '1', 'c1', 1)"
             ),
         ),
         (

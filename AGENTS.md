@@ -171,9 +171,17 @@ outside.
 
 `instance_secret_ids` lists the protocol instances an actor runs: its own, plus
 one per owner it mirrors as a replica. More than one means replica mode is in
-play. Replica instances, and the routes of contacts minted but not yet paired
-against (within their one-hour lifetime), are rebuilt from the database at
-boot, so a restart does not strand either.
+play. The node records each instance when it creates it, and each contact a
+helper mints until it pairs or its one-hour lifetime ends (tables
+`protocol_instances` and `minted_contacts`), and rebuilds both at boot, so a
+restart does not strand either; a contact keeps what is left of its lifetime.
+
+On a Postgres node an actor's protocol state is in its own schema,
+`derec_<actor id without hyphens>`, managed by `derec-postgres-sqlx` — query
+that schema, not the app's `channels`/`secrets`/`shares` tables in `public`,
+which only a SQLite node uses. The node itself never reads either set of
+store tables: what it needs to know it records in its own tables, and the
+rest it asks the stores through the SDK's store traits.
 
 ### "Set up a pool with a specific transport mix"
 
@@ -259,7 +267,8 @@ If you are an agent *modifying* the app rather than driving it:
   bullet that covers the feature instead of appending a history of edits. Pure
   refactors, tests and internal renames do not need an entry.
 - **The app's version is the SDK's**, optionally with a pre-release suffix
-  (`0.0.8-alpha.1`, `-beta.N`, `-rc.N`). It is declared once, as `version` in
+  (`0.0.11-alpha.1`, `-beta.N`, `-rc.N`); a pre-release SDK is matched exactly
+  (`1.0.0-alpha.5`). It is declared once, as `version` in
   `apps/backend/Cargo.toml`; change it only with `scripts/version.sh set
   <version>`, which rewrites every copy (web package, `openapi.yaml`, the
   Dockerfile, the compose files, the image tags in the docs, the CHANGELOG

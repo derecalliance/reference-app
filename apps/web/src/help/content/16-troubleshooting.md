@@ -62,6 +62,7 @@ First stops for anything not listed: the **Console** (expand it, filter to the s
 | *Refused X's share of vN* | This secret, as a helper, refused a share that does not decode, does not verify, does not fit, or conflicts with one it already holds. The owner was told why. | Usually the owner runs a different SDK build; both sides need the same share format. |
 | *X could not process a message from this secret* | The peer answered with an error response, typically because it could not decode what was sent. | Check both sides run compatible SDK builds. |
 | *Last share: No answer* / *Last share: Not reachable* on a channel | The newest share to that helper failed. | Bring it online (Participants) or fix its address; the next publish retries. |
+| *Earlier version helpers keep* offers no choice, or automatic cleanup went back to *Manually* | From SDK 1.0.0-alpha.5 the library chooses the version helpers keep by the protocol's rule (the newest earlier version whose round did not fall short), so *Choose at each publish* and the cleanup that followed it (*Follow what helpers keep*) are gone. A secret saved with either loads without them. | Nothing to do. For automatic cleanup, pick *Keep the last N versions*. |
 
 ## Verification
 
@@ -83,7 +84,7 @@ First stops for anything not listed: the **Console** (expand it, filter to the s
 | *Nothing found* on a helper | It has not linked this channel to your old one. | **Link** on the helper's side, then discover again. |
 | *No answer* on a helper | It could not be reached; the reason is on hover. | Check it is online and reachable. |
 | *Only X of the T helpers needed hold this version.* | Not enough holders. | Pair and link more helpers, or recover another version. |
-| *… refused — it holds no share of vN* | The helper does not hold that version (it may have been dropped by a later `keepVersion`: helpers keep at most one earlier version). | Recover a newer version, or rely on the other helpers. |
+| *… refused — it holds no share of vN* | The helper does not hold that version (it may have been dropped by a later `keepVersion`: helpers keep at most one earlier version, which the library chooses). | Recover a newer version, or rely on the other helpers. |
 | *… sent a corrupted recovery share (…)* | The helper sent a share that failed its checks. | The recovery continues without it. Consider **Unpair…**. |
 | *Not enough shares to reconstruct the secret (…, N did not answer in time)* | The recovery waited 60 seconds for the helpers that stayed silent, then decided on the shares it had. | Bring those helpers online (a browser helper's tab must be open), then **Try Again**. |
 | *Helpers disagree about vN* / *Helpers returned N different secrets for vN* | Valid shares from different helpers rebuild different secrets, or one secret against shares of another (SDK 0.0.11). Some helpers may be colluding. | Compare the cards on the Recovery tab and restore only the secret you recognise. See [Helpers that disagree](06-recovery-and-restore.md#helpers-that-disagree). |
@@ -98,6 +99,7 @@ First stops for anything not listed: the **Console** (expand it, filter to the s
 | *vN is still being published …* (on a disabled button, or as an error) | A round is still open; nothing that publishes starts until it settles. See [One round at a time](04-protecting-secrets.md#one-round-at-a-time). | Wait for every helper to answer, or for the round to time out. |
 | *An unpair is waiting for the helper's answer …* | An unpair is in flight; completing it publishes a new version, so nothing else that publishes starts first. | Wait for the helper to acknowledge, or for the unpair to time out. |
 | *The channel key changed while you were comparing …* | The library derived a different code than the one shown, and from SDK 0.0.10 revoked the pending pairing. | Pair again. |
+| *The replica … was not restored: a restore rebuilds no replica group* | SDK 1.0 restores a secret as a lone owner and never rebuilds its replica group. | Pair the devices you still have with this one again, as replicas. |
 | *… never announced a replica id, so there is no group member to remove* | The pairing never completed far enough. | Use **Forget**. |
 | *This device is blocked: adopting a mirrored secret failed after its own secret was erased.* | An adoption failed part-way. | Inspect the device; remove the secret from the browser and pair again. |
 | A *Review…* banner and a **Replace this secret?** dialog, with no adoption question in the fingerprint dialog | A replica confirmed before this version of the app; it still uses the older adoption flow. | **Erase and adopt** to take the source's secret, or **Reject** (nothing is erased; it is offered again on the next sync). |

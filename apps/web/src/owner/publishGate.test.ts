@@ -21,7 +21,7 @@ function helper(n: number, weight?: number): PairedParticipant {
 }
 
 function policy(defaultThreshold: number, defaultWeights: Record<string, number> = {}): PublishPolicy {
-  return { defaultThreshold, defaultWeights, helperRetention: { mode: 'latestCommitted' }, proofCleanup: { mode: 'manual' } }
+  return { defaultThreshold, defaultWeights, proofCleanup: { mode: 'manual' } }
 }
 
 describe('publishReadiness', () => {

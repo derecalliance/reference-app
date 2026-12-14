@@ -7,6 +7,7 @@
 import type { PendingProtectRound, Secret, RecoveredSecret, RecoveredSecretTransport } from './types'
 import { protocolName } from './contactDto'
 import { fromLegacyRecord, SECRET_KEY_PREFIX } from './secretStorage'
+import { activityFromNotifications, type LegacyNotification } from './secret/activity'
 
 /** Storage envelope. Kept so the stored shape can grow a discriminant later. */
 interface StoredSecret {
@@ -132,6 +133,8 @@ function normalizeRecoveredSecret(recovered: RecoveredSecret): RecoveredSecret {
 interface LegacySecretFields {
   /** Superseded by `pendingProtectRounds` once rounds could overlap. */
   pendingProtectRound?: PendingProtectRound
+  /** Superseded by `activity`: each became an activity carrying its alert. */
+  notifications?: LegacyNotification[]
 }
 
 /**
@@ -140,9 +143,11 @@ interface LegacySecretFields {
  * `undefined`, which breaks runtime code that accesses them directly.
  */
 function normalizeSecret(raw: LegacySecretFields & Partial<Secret> & Pick<Secret, 'id'>): Secret {
-  const { pendingProtectRound: legacyRound, ...rest } = raw
+  const { pendingProtectRound: legacyRound, notifications, ...rest } = raw
   return {
     ...rest,
+    // Records saved before the Activity tab kept notifications instead.
+    activity: raw.activity ?? (notifications && notifications.length > 0 ? activityFromNotifications(notifications) : undefined),
     // Records saved before rounds could overlap held at most one.
     pendingProtectRounds:
       raw.pendingProtectRounds ?? (legacyRound ? [legacyRound] : undefined),

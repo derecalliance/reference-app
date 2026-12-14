@@ -347,6 +347,12 @@ impl DatabaseUrl {
         self.0.contains(":memory:") || self.0.contains("mode=memory")
     }
 
+    /// Whether this names a Postgres database, whose protocol state then
+    /// lives in `derec-postgres-sqlx`'s schemas rather than the app's tables.
+    pub fn is_postgres(&self) -> bool {
+        self.0.starts_with("postgres://") || self.0.starts_with("postgresql://")
+    }
+
     /// Replace the password in a URL's credentials with `***` — for a setting
     /// as written, before it is resolved.
     ///
@@ -660,5 +666,14 @@ mod tests {
         assert!(!is_ephemeral("sqlite://./derec.db?mode=rwc"));
         assert!(!is_ephemeral("postgres://db:5432/derec"));
         assert!(!is_ephemeral(""), "the default is a file, not memory");
+    }
+
+    #[test]
+    fn only_a_postgres_url_selects_the_postgres_protocol_stores() {
+        assert!(DatabaseUrl::from("postgres://db:5432/derec").is_postgres());
+        assert!(DatabaseUrl::from("postgresql://db:5432/derec").is_postgres());
+        assert!(!DatabaseUrl::from("derec.db").is_postgres());
+        assert!(!DatabaseUrl::from("sqlite::memory:").is_postgres());
+        assert!(!DatabaseUrl::from("").is_postgres());
     }
 }

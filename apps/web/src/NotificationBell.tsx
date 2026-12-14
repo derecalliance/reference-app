@@ -9,11 +9,11 @@ import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined'
 import { Badge, Box, Divider, IconButton, ListItemIcon, ListItemText, Menu, MenuItem, Typography } from '@mui/material'
 import { keyframes } from '@mui/material/styles'
 
-import type { SecretNotification } from './types'
+import type { SecretActivity } from './types'
 import type { SecretEntry } from './secret/manager'
-import { unreadCount } from './secret/notifications'
+import { alertedActivity, unreadCount } from './secret/activity'
 
-/** How many notifications the dropdown lists; the rest are on each secret's tab. */
+/** How many alerts the dropdown lists; the rest are on each secret's Activity tab. */
 const MENU_SIZE = 8
 
 /** A short swing every few seconds, then still — enough to catch the eye, not to nag. */
@@ -27,8 +27,8 @@ const ring = keyframes`
 
 interface NotificationBellProps {
   entries: readonly SecretEntry[]
-  /** Open a secret's Notifications tab, marking `notificationId` read when one was picked. */
-  onOpen: (localSecretId: string, notificationId: string | null) => void
+  /** Open a secret's Activity tab on `activityId`, marking its alert read, when one was picked. */
+  onOpen: (localSecretId: string, activityId: string | null) => void
   /** The secret on screen, whose tab "View all" opens; `null` hides it. */
   currentLocalSecretId: string | null
 }
@@ -36,27 +36,29 @@ interface NotificationBellProps {
 interface BellItem {
   localSecretId: string
   secretName: string
-  notification: SecretNotification
+  activity: SecretActivity
 }
 
 /**
- * Every secret's notifications behind one bell. An unread critical one —
- * a failed verification — turns the badge red and rings the bell until it is
- * read; with reduced motion the badge alone says it.
+ * Every secret's alerts behind one bell: the activities a counterparty's
+ * answer, a timeout or a failure made worth telling the owner about. An unread
+ * critical one turns the badge red and rings the bell until it is read; with
+ * reduced motion the badge alone says it. Picking one opens the activity it
+ * belongs to.
  */
 export function NotificationBell({ entries, onOpen, currentLocalSecretId }: NotificationBellProps) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null)
 
   const totals = entries.reduce(
     (sum, e) => {
-      const unread = unreadCount(e.notifications)
+      const unread = unreadCount(e.activity)
       return { total: sum.total + unread.total, critical: sum.critical + unread.critical }
     },
     { total: 0, critical: 0 },
   )
   const items: BellItem[] = entries
-    .flatMap(e => e.notifications.map(notification => ({ localSecretId: e.id, secretName: e.name, notification })))
-    .sort((a, b) => b.notification.at - a.notification.at)
+    .flatMap(e => alertedActivity(e.activity).map(activity => ({ localSecretId: e.id, secretName: e.name, activity })))
+    .sort((a, b) => (b.activity.alert?.at ?? 0) - (a.activity.alert?.at ?? 0))
     .slice(0, MENU_SIZE)
   const alarming = totals.critical > 0
   const label =
@@ -64,9 +66,9 @@ export function NotificationBell({ entries, onOpen, currentLocalSecretId }: Noti
       ? 'Notifications'
       : `Notifications — ${totals.total} unread${alarming ? `, ${totals.critical} critical` : ''}`
 
-  const pick = (localSecretId: string, notificationId: string | null) => {
+  const pick = (localSecretId: string, activityId: string | null) => {
     setAnchor(null)
-    onOpen(localSecretId, notificationId)
+    onOpen(localSecretId, activityId)
   }
 
   return (
@@ -107,17 +109,20 @@ export function NotificationBell({ entries, onOpen, currentLocalSecretId }: Noti
       >
         {items.length === 0 ? (
           <MenuItem disabled>
-            <ListItemText primary="No notifications yet" />
+            <ListItemText primary="Nothing needs your attention yet" />
           </MenuItem>
         ) : (
-          items.map(({ localSecretId, secretName, notification: n }) => (
+          items.map(({ localSecretId, secretName, activity }) => {
+            const read = activity.alert?.read ?? true
+            const at = activity.alert?.at ?? activity.updatedAt
+            return (
             <MenuItem
-              key={n.id}
-              onClick={() => pick(localSecretId, n.id)}
-              sx={{ alignItems: 'flex-start', whiteSpace: 'normal', opacity: n.read ? 0.7 : 1 }}
+              key={activity.id}
+              onClick={() => pick(localSecretId, activity.id)}
+              sx={{ alignItems: 'flex-start', whiteSpace: 'normal', opacity: read ? 0.7 : 1 }}
             >
               <ListItemIcon sx={{ mt: 0.25 }}>
-                {n.severity === 'critical' ? (
+                {activity.alert?.severity === 'critical' ? (
                   <ErrorOutlineIcon fontSize="small" color="error" />
                 ) : (
                   <InfoOutlinedIcon fontSize="small" color="action" />
@@ -125,24 +130,25 @@ export function NotificationBell({ entries, onOpen, currentLocalSecretId }: Noti
               </ListItemIcon>
               <ListItemText
                 primary={
-                  <Box component="span" sx={{ fontWeight: n.read ? 400 : 600 }}>
-                    {n.title}
+                  <Box component="span" sx={{ fontWeight: read ? 400 : 600 }}>
+                    {activity.title}
                   </Box>
                 }
                 secondary={
                   <Typography component="span" variant="caption" color="text.secondary">
-                    {secretName} · {new Date(n.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                    {n.read ? '' : ' · unread'}
+                    {secretName} · {new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    {read ? '' : ' · unread'}
                   </Typography>
                 }
               />
             </MenuItem>
-          ))
+            )
+          })
         )}
         {currentLocalSecretId && <Divider />}
         {currentLocalSecretId && (
           <MenuItem onClick={() => pick(currentLocalSecretId, null)}>
-            <ListItemText primary="View all for this secret" sx={{ textAlign: 'center' }} />
+            <ListItemText primary="View all activity for this secret" sx={{ textAlign: 'center' }} />
           </MenuItem>
         )}
       </Menu>

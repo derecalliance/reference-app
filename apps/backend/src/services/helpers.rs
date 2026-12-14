@@ -249,7 +249,7 @@ impl HelperService for HelperServiceImpl {
         // Registered before it is spawned: a running actor nothing lists is an
         // orphan that ticks against the database until the process ends, while
         // a listed actor that failed to start is a row this can take back.
-        if let Err(e) = self.gateway.spawn(&helper, &settings) {
+        if let Err(e) = self.gateway.spawn(&helper, &settings).await {
             self.unregister_unstarted(&helper.id).await;
             tracing::error!(helper_id = %helper.id, error = %e, "helper failed to start");
             return Err(ServiceError::Internal(
@@ -332,6 +332,7 @@ impl HelperService for HelperServiceImpl {
                 Ok(Some(stored)) => self
                     .gateway
                     .spawn(helper, &stored)
+                    .await
                     .map_err(|e| e.to_string()),
                 Ok(None) => Err("no stored settings for a just-created helper".to_owned()),
                 Err(e) => Err(e.to_string()),
@@ -1236,7 +1237,10 @@ mod tests {
             .await
             .expect("sets");
         assert_eq!(set, HelperFault::CorruptedShares);
-        assert_eq!(fixture.faults.fault_now(&alex.id), HelperFault::CorruptedShares);
+        assert_eq!(
+            fixture.faults.fault_now(&alex.id),
+            HelperFault::CorruptedShares
+        );
 
         fixture
             .service()
@@ -1313,9 +1317,16 @@ mod tests {
         let alex = fixture.helper("Alex");
         fixture.records.hold(alex.id, 7);
 
-        let error = fixture.service().delete(alex.id).await.expect_err("refused");
+        let error = fixture
+            .service()
+            .delete(alex.id)
+            .await
+            .expect_err("refused");
 
-        assert!(matches!(error, ServiceError::ParticipantPaired(_)), "got {error:?}");
+        assert!(
+            matches!(error, ServiceError::ParticipantPaired(_)),
+            "got {error:?}"
+        );
         assert!(fixture.gateway.shut_down().is_empty());
         assert!(fixture.data.erased().is_empty());
         assert_eq!(fixture.actors.all_actors().len(), 1);
