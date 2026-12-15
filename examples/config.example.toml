@@ -90,8 +90,9 @@ participant_count = 7
 # testing shortcut. Unset: 3, or participant_count if lower.
 # pre_paired_count = 3
 #
-# Paired participants required before secret protection is allowed. Unset: 3,
-# or participant_count if lower.
+# The fixed threshold new secrets fall back to when switched from a percentage
+# to a fixed number (a new secret starts at 50% of its helpers' subshares).
+# Unset: 3, or participant_count if lower.
 # min_participants = 3
 #
 # Paired participants below which the UI shows a warning. Must fall between
