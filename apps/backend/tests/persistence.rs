@@ -35,14 +35,16 @@ fn helper_channel(channel_id: u64) -> HelperChannel {
         channel_id: ChannelId(channel_id),
         // At least one endpoint: the library refuses to load a record whose
         // endpoints were all filtered away.
-        transports: vec![derec_proto::TransportProtocol {
+        transports: derec_proto::TransportProtocol {
             uri: format!("https://example.test/derec/{channel_id}"),
             protocol: derec_proto::Protocol::Https as i32,
-        }],
+        }
+        .into(),
         communication_info: Default::default(),
         peer_role: derec_proto::SenderKind::Owner,
         status: ChannelStatus::Paired,
         created_at: 0,
+        weight: 1,
     }
 }
 
@@ -173,6 +175,7 @@ async fn a_helper_provisioned_before_a_restart_comes_back_with_its_identity() {
         state
             .runtime
             .spawn(&helper, &settings)
+            .await
             .expect("the helper starts");
 
         (helper.id, settings.replica_id)
@@ -655,6 +658,7 @@ async fn provision(state: &Node, mode: TransportMode) -> derec_backend::models::
     state
         .runtime
         .spawn(&helper, &settings)
+        .await
         .expect("the helper starts");
     helper
 }
@@ -679,10 +683,9 @@ async fn mint(
 
 #[actix_rt::test]
 async fn a_helpers_replica_instances_come_back_with_it() {
-    // Replica instances are created on demand and recorded nowhere but in the
-    // rows they write, so a restart used to bring back only the own instance:
-    // every replica channel was then dropped as "no instance owns this
-    // channel".
+    // Replica instances are created on demand, so a restart used to bring
+    // back only the own instance: every replica channel was then dropped as
+    // "no instance owns this channel". The app records each one it creates.
     const OWNER_SECRET: u64 = 0x0A11CE;
     const REPLICA_CHANNEL: u64 = 0xBEEF;
 
@@ -698,14 +701,15 @@ async fn a_helpers_replica_instances_come_back_with_it() {
         let helper = provision(&state, TransportMode::Http).await;
         let addr = running(&state, helper.id);
 
-        addr.send(
-            derec_backend::infrastructure::actors::provisioned::EnsureReplicaInstanceMsg {
-                owner_secret_id: OWNER_SECRET,
-            },
-        )
-        .await
-        .expect("the actor is alive")
-        .expect("the replica instance is created");
+        use derec_backend::services::ports::ActorGateway;
+        assert!(
+            state
+                .runtime
+                .ensure_replica_instance(&helper.id, OWNER_SECRET)
+                .await
+                .expect("the replica instance is created"),
+            "created just now"
+        );
         // A contact the owner has not paired against yet, and a channel it
         // already paired, both on the replica instance.
         let contact = mint(&addr, Some(OWNER_SECRET)).await;
@@ -789,7 +793,7 @@ async fn an_open_contact_still_routes_after_a_restart_until_its_lifetime_ends() 
         let stale = derec_backend::utils::time::now_unix_secs()
             - derec_backend::infrastructure::routing::PIN_TTL.as_secs() as i64
             - 5;
-        sqlx::query("UPDATE secrets SET created_at = $1 WHERE channel_id = $2")
+        sqlx::query("UPDATE minted_contacts SET created_at = $1 WHERE channel_id = $2")
             .bind(stale)
             .bind(expired.to_string())
             .execute(&pool)

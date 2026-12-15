@@ -15,8 +15,8 @@
 #
 # What gets published is the version in apps/backend/Cargo.toml (see
 # scripts/version.sh), built from the commit tagged v<version>, for both
-# platforms. A pre-release (0.0.8-alpha.1) is pushed under its own tag only; a
-# release (0.0.8) also moves `latest`. A version already in the registry is
+# platforms. A pre-release (0.0.11-alpha.1) is pushed under its own tag only; a
+# release (0.0.11) also moves `latest`. A version already in the registry is
 # never overwritten: publish the next pre-release instead.
 #
 # Before the first run: `docker login ghcr.io` with a token that can write

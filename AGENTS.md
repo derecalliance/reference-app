@@ -45,6 +45,14 @@ A `204` has no body. The transport keeps its own shapes: `POST /derec/{id}` and
 `POST /derec/relay` answer an empty `202`, `GET /derec/{id}/mailbox` answers
 `{"messages": [{"data": "<base64url>"}]}`, and `/health` an empty `200`.
 
+One `/api/v1` route negotiates its body: `POST /api/v1/actors/{id}/contact`
+with `Accept: application/octet-stream` answers the encoded protobuf
+`ContactMessage` — no envelope, `Content-Type: application/octet-stream`, the
+request id only in `x-request-id` — so a backend can hand the bytes straight to
+its SDK. Without that header (or with `*/*` or `application/json`) it is the
+JSON envelope as usual. Its errors are the JSON envelope either way, so check
+the status before decoding.
+
 **Every error, everywhere, has one shape** — the transport, unknown paths (404)
 and wrong methods (405) included:
 
@@ -163,9 +171,17 @@ outside.
 
 `instance_secret_ids` lists the protocol instances an actor runs: its own, plus
 one per owner it mirrors as a replica. More than one means replica mode is in
-play. Replica instances, and the routes of contacts minted but not yet paired
-against (within their one-hour lifetime), are rebuilt from the database at
-boot, so a restart does not strand either.
+play. The node records each instance when it creates it, and each contact a
+helper mints until it pairs or its one-hour lifetime ends (tables
+`protocol_instances` and `minted_contacts`), and rebuilds both at boot, so a
+restart does not strand either; a contact keeps what is left of its lifetime.
+
+On a Postgres node an actor's protocol state is in its own schema,
+`derec_<actor id without hyphens>`, managed by `derec-postgres-sqlx` — query
+that schema, not the app's `channels`/`secrets`/`shares` tables in `public`,
+which only a SQLite node uses. The node itself never reads either set of
+store tables: what it needs to know it records in its own tables, and the
+rest it asks the stores through the SDK's store traits.
 
 ### "Set up a pool with a specific transport mix"
 
@@ -189,6 +205,20 @@ POST /api/v1/helpers/{id}/toggle-status   { "disabled": true }
 Messages to it are discarded, not queued. In the event log this shows as
 `outcome: "dropped"` — distinct from `refused`, which means there was nowhere
 to put it.
+
+### "Simulate a misbehaving helper"
+
+```
+PUT /api/v1/helpers/{id}/fault   { "fault": "corrupted_shares" }
+```
+
+`lost_shares`, `corrupted_shares`, `refuses_new_shares`,
+`refuses_verification`, or `none` to restore it. Applied in `SqlShareStore`
+through the SDK's own store contract (a share not found, read back altered,
+or `ShareStoreError::Refused`), so the library answers owners as a real
+helper in that state would — no protocol logic in the backend. A property of
+the helper, seen by every owner it serves; stored rows are never changed, and
+it is independent of `toggle-status`.
 
 ### "Poll for new activity"
 
@@ -218,10 +248,11 @@ reference for how the screens fit together. `apps/web/e2e/app.ts` holds the
 helpers. Prefer the HTTP surface above unless you specifically need to exercise
 the browser-side SDK.
 
-The browser is multi-vault: each vault is one owner actor (`role: owner` in
-`/api/v1/debug/state`), a tab runs every vault its browser holds, and a Web Lock keeps
-any one vault to a single tab. Screens are hash routes — `#/` (vault list),
-`#/new`, `#/new/claim`, `#/vault/{owner actor id}`.
+The browser is multi-secret: each secret is one owner actor (`role: owner` in
+`/api/v1/debug/state`), a tab runs every secret its browser holds, and a Web Lock keeps
+any one secret to a single tab. Screens are hash routes — `#/` (secret list),
+`#/new`, `#/new/claim`, `#/secret/{owner actor id}` (older `#/vault/…` links
+still open).
 
 ## Changing this repository
 
@@ -236,7 +267,8 @@ If you are an agent *modifying* the app rather than driving it:
   bullet that covers the feature instead of appending a history of edits. Pure
   refactors, tests and internal renames do not need an entry.
 - **The app's version is the SDK's**, optionally with a pre-release suffix
-  (`0.0.8-alpha.1`, `-beta.N`, `-rc.N`). It is declared once, as `version` in
+  (`0.0.11-alpha.1`, `-beta.N`, `-rc.N`); a pre-release SDK is matched exactly
+  (`1.0.0-alpha.5`). It is declared once, as `version` in
   `apps/backend/Cargo.toml`; change it only with `scripts/version.sh set
   <version>`, which rewrites every copy (web package, `openapi.yaml`, the
   Dockerfile, the compose files, the image tags in the docs, the CHANGELOG

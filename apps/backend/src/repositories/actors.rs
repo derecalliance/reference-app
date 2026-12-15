@@ -7,6 +7,7 @@
 //! browser contexts at, so there is no grouping above this.
 
 use async_trait::async_trait;
+use derec_library::types::ReplicaId;
 use uuid::Uuid;
 
 use super::sdk::{id_to_text, text_to_id};
@@ -175,7 +176,10 @@ impl ActorRepository for SqlActorRepository {
 
         row.map(|(replica_id, timeout_secs, unpair_ack)| {
             Ok(ActorSettings {
-                replica_id: text_to_id(&replica_id).map_err(RepositoryError::corrupt)?,
+                replica_id: text_to_id(&replica_id)
+                    .map_err(RepositoryError::corrupt)
+                    .and_then(|id| ReplicaId::try_from(id).map_err(RepositoryError::corrupt))?
+                    .get(),
                 timeout_secs: u32::try_from(timeout_secs).map_err(RepositoryError::corrupt)?,
                 unpair_ack: unpair_ack_of(&unpair_ack)?,
             })

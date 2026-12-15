@@ -29,6 +29,7 @@ fn kind_text(kind: SecretKind) -> &'static str {
         SecretKind::SharedKey => "shared_key",
         SecretKind::PairingSecret => "pairing_secret",
         SecretKind::PairingContact => "pairing_contact",
+        SecretKind::KeyRing => "key_ring",
     }
 }
 
@@ -38,6 +39,7 @@ fn kind_of(value: &SecretValue) -> SecretKind {
         SecretValue::SharedKey(_) => SecretKind::SharedKey,
         SecretValue::PairingSecret(_) => SecretKind::PairingSecret,
         SecretValue::PairingContact(_) => SecretKind::PairingContact,
+        SecretValue::KeyRing(_) => SecretKind::KeyRing,
     }
 }
 
@@ -154,46 +156,59 @@ impl DeRecSecretStore for SqlSecretStore {
         channel_id: ChannelId,
         value: SecretValue,
     ) -> SecretStoreFuture<'_, ()> {
+        self.save_many(secret_id, vec![(channel_id, value)])
+    }
+
+    fn save_many(
+        &mut self,
+        secret_id: u64,
+        entries: Vec<(ChannelId, SecretValue)>,
+    ) -> SecretStoreFuture<'_, ()> {
         let pool = self.pool.clone();
         let secret = id_to_text(secret_id);
-        let channel = id_to_text(channel_id.0);
-        let kind = kind_text(kind_of(&value));
         let actor = self.actor_id.clone();
 
         Box::pin(async move {
-            let json = serde_json::to_string(&value).map_err(backend)?;
+            if entries.is_empty() {
+                return Ok(());
+            }
 
+            // One transaction for the list: `restore` writes every key ring
+            // in one call, and a half-written set would strand channels.
             let mut tx = crate::repositories::begin_write(&pool)
                 .await
                 .map_err(backend)?;
 
-            sqlx::query(
-                "DELETE FROM secrets \
-                 WHERE secret_id = $1 AND channel_id = $2 AND kind = $3 AND actor_id = $4",
-            )
-            .bind(&secret)
-            .bind(&channel)
-            .bind(kind)
-            .bind(&actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+            for (channel_id, value) in &entries {
+                let channel = id_to_text(channel_id.0);
+                let kind = kind_text(kind_of(value));
+                let json = serde_json::to_string(value).map_err(backend)?;
 
-            // `created_at` is what lets a restart tell a contact still inside
-            // its lifetime from an expired one; see `unpaired_contacts`.
-            sqlx::query(
-                "INSERT INTO secrets (secret_id, channel_id, kind, value, actor_id, created_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6)",
-            )
-            .bind(&secret)
-            .bind(&channel)
-            .bind(kind)
-            .bind(&json)
-            .bind(&actor)
-            .bind(crate::utils::time::now_unix_secs())
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+                sqlx::query(
+                    "DELETE FROM secrets \
+                     WHERE secret_id = $1 AND channel_id = $2 AND kind = $3 AND actor_id = $4",
+                )
+                .bind(&secret)
+                .bind(&channel)
+                .bind(kind)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+
+                sqlx::query(
+                    "INSERT INTO secrets (secret_id, channel_id, kind, value, actor_id) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(&secret)
+                .bind(&channel)
+                .bind(kind)
+                .bind(&json)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
 
             tx.commit().await.map_err(backend)?;
             Ok(())
@@ -226,6 +241,49 @@ impl DeRecSecretStore for SqlSecretStore {
             .map_err(backend)?;
 
             // Idempotent by contract: removing an absent secret is not an error.
+            Ok(())
+        })
+    }
+
+    fn remove_many(
+        &mut self,
+        secret_id: u64,
+        entries: &[(ChannelId, SecretKind)],
+    ) -> SecretStoreFuture<'_, ()> {
+        let pool = self.pool.clone();
+        let secret = id_to_text(secret_id);
+        let actor = self.actor_id.clone();
+        let keys: Vec<(String, &'static str)> = entries
+            .iter()
+            .map(|(channel_id, kind)| (id_to_text(channel_id.0), kind_text(*kind)))
+            .collect();
+
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(());
+            }
+
+            let mut tx = crate::repositories::begin_write(&pool)
+                .await
+                .map_err(backend)?;
+
+            // Idempotent per entry, as `remove` is: an absent row deletes
+            // nothing.
+            for (channel, kind) in &keys {
+                sqlx::query(
+                    "DELETE FROM secrets \
+                     WHERE secret_id = $1 AND channel_id = $2 AND kind = $3 AND actor_id = $4",
+                )
+                .bind(&secret)
+                .bind(channel)
+                .bind(*kind)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
+
+            tx.commit().await.map_err(backend)?;
             Ok(())
         })
     }
