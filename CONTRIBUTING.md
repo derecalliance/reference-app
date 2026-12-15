@@ -39,7 +39,7 @@ The backend deliberately implements **no protocol logic** — see
 
 Before building the project, install the required development tools:
 
-- Rust (1.89 or newer)
+- Rust (1.95 or newer)
 - `protoc` (Protocol Buffers compiler), for the backend's vendored transport protos
 - Node.js (22 or newer) and npm
 - Google Chrome, for the end-to-end tests
@@ -64,7 +64,7 @@ npm install
 npm run dev
 ```
 
-Then open `http://localhost:5173/reference-app/`.
+Then open `http://localhost:5173/`.
 
 Run tests:
 
@@ -202,8 +202,13 @@ The app's version is declared once, as `version` in
 It is the SDK version, optionally with a pre-release suffix:
 
 ```
-0.0.8-alpha.1 → 0.0.8-alpha.2 → … → 0.0.8-rc.1 → 0.0.8
+0.0.11-alpha.1 → 0.0.11-alpha.2 → … → 0.0.11-rc.1 → 0.0.11
 ```
+
+An SDK that is itself a pre-release is matched exactly: built against
+`1.0.0-alpha.5`, the app is `1.0.0-alpha.5`. The crates are pinned with `=`
+(`derec-library = { version = "=1.0.0-alpha.5", … }`) so a newer pre-release is
+never picked up by `cargo update`.
 
 Every other copy (the web package, the API spec, the Dockerfile, the compose
 files, the image tags in the docs, the CHANGELOG heading) follows it.
@@ -211,11 +216,11 @@ files, the image tags in the docs, the CHANGELOG heading) follows it.
 
 ```bash
 scripts/version.sh                     # print it
-scripts/version.sh check               # every copy agrees, and the base is the SDK's
-scripts/version.sh set 0.0.8-alpha.2   # change it everywhere
+scripts/version.sh check               # every copy agrees, and matches the SDK
+scripts/version.sh set 0.0.11-alpha.2   # change it everywhere
 ```
 
-`set` refuses a version whose base is not the pinned SDK: moving to a new SDK
+`set` refuses a version that is not the pinned SDK's: moving to a new SDK
 means bumping `derec-library`, `derec-proto` and `@derec-alliance/web` first.
 
 ## Publishing the image
@@ -229,15 +234,15 @@ moves `latest`. A version already published is never overwritten.
 1. **Set the version** and commit the result:
 
    ```bash
-   scripts/version.sh set 0.0.8-alpha.1
+   scripts/version.sh set 0.0.11-alpha.1
    ```
 
 2. **Tag the release commit and push the tag.** The image's `revision` label
    points at this commit, so it must be on GitHub:
 
    ```bash
-   git tag -a v0.0.8-alpha.1 -m "Release 0.0.8-alpha.1"
-   git push origin v0.0.8-alpha.1
+   git tag -a v0.0.11-alpha.1 -m "Release 0.0.11-alpha.1"
+   git push origin v0.0.11-alpha.1
    ```
 
 3. **Log in to GHCR** (once per machine) with a GitHub token that has

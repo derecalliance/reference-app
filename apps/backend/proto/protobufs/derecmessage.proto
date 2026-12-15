@@ -44,7 +44,7 @@ package org.derecalliance.derec.protobuf;
 // A DeRecMessage provides:
 //
 // - protocol versioning information for compatibility handling
-// - ordering guarantees via a monotonically increasing sequence number
+// - the epoch of the channel key the payload is encrypted under
 // - channel identification for routing and key selection
 // - a timestamp for replay protection and observability
 // - an encrypted payload containing exactly one protocol message
@@ -54,25 +54,58 @@ package org.derecalliance.derec.protobuf;
 //
 // # Ordering and Idempotency
 //
-// Communication follows a request/response pattern:
+// Request/response pairing is defined per message type: each request
+// message has a corresponding response message, and the response envelope
+// echoes the request's `traceId`. Most flows are initiated by the Owner;
+// some, such as UpdateChannelInfo, may be initiated by either party.
 //
-// - The Owner sends a request message
-// - The Helper replies with a corresponding response
+// Delivery of every message, responses included, follows the transport,
+// which is push: a response is a separate delivery to the requester's own
+// endpoint, not a return value on the delivery that carried the request.
 //
-// The `sequence` field is used to:
+// The `sequence` field carries the epoch of the channel key the payload is
+// encrypted under; it is not a message counter. A pairing envelope uses 0, and
+// so does every channel envelope until the channel's key rotates. The
+// receiver selects the key by this value, which is outside the encryption: a
+// tampered value selects the wrong key and the payload does not decrypt.
 //
-// - enforce message ordering
-// - detect duplicates or out-of-order delivery
-// - support replay protection
+// An envelope older than the receiver's configured inbound-message window is
+// discarded. After decryption the receiver also checks that
+// `envelope.timestamp` equals the inner message's `timestamp`, and discards
+// the message if they differ or either is absent.
 //
-// Implementations SHOULD treat messages as idempotent and be resilient to
-// retries and duplicate deliveries.
+// Within the window, detecting a message delivered more than once is the
+// receiving application's transport layer's job. Both ends of a channel
+// encrypt under one key, so a message delivered back to its own sender
+// decrypts there too. The transport MUST:
+//
+// - identify an envelope by a hash of its `message` field only. `sequence`
+//  and `traceId` are not authenticated, and an envelope can be re-encoded,
+//  so a copy can arrive as different bytes;
+// - keep the identity of every envelope it accepted and of every envelope
+//  it sent until the later of its arrival (or sending) and its `timestamp`,
+//  plus the inbound-message window, and drop an inbound envelope whose
+//  identity it keeps;
+// - record an inbound identity only once the message was accepted.
+//
+// A message held back and delivered late is a first delivery and is not
+// caught this way. A receiver MUST NOT store a share version older than the
+// newest it stores on the channel, and SHOULD reject a channel-info update
+// older than the last one it accepted on the channel.
 //
 // # Key Rotation
 //
-// The sequence number may also be used as a trigger for automatic key rotation.
-// When a configured threshold is reached, implementations MAY initiate a key
-// rotation flow to maintain forward secrecy.
+// The channel key is a chain K0, K1, K2, ... where K0 is the key pairing
+// established and K(e+1) = HMAC-SHA256(K(e), "derec channel key v1" ||
+// be32(e+1)). The Owner advances each Helper channel one epoch in every
+// sharing round that reaches the threshold (a round below it advances none),
+// and the replica group channel one epoch on every publish to replicas. The
+// Helper only follows, by deriving forward from a key it holds when a
+// message arrives under a newer epoch. A receiver derives at most 512 steps
+// from a key it holds, so a forged epoch cannot cause unbounded work, and a
+// message under an epoch it cannot reach is ignored. A party keeps its newest
+// key and the key of every epoch a stored secret version travelled under, and
+// nothing else.
 //
 // # Versioning
 //
@@ -103,17 +136,17 @@ message DeRecMessage {
   // or message types.
   uint32 protocolVersionMinor = 2;
 
-  // Monotonically increasing message sequence number.
+  // Epoch of the channel key the payload is encrypted under.
   //
-  // This value increments by 1 for each message sent on a given channel.
-  // It is used to:
+  // The channel key starts at epoch 0, the key pairing established, and
+  // advances one epoch each time the Owner rotates it. A pairing envelope
+  // carries 0. The receiver selects the decryption key by this value, so it
+  // is not a message counter and does not order, deduplicate or replay-protect
+  // messages; replay protection relies on `timestamp`.
   //
-  // - enforce ordering
-  // - detect duplicates or missing messages
-  // - support replay protection
-  //
-  // Implementations MAY also use this value to trigger automatic key rotation
-  // once a predefined threshold is reached.
+  // This field is outside the encryption and, unlike `timestamp` and the
+  // protocol version, has no copy in the encrypted payload. A tampered value
+  // selects the wrong key and the payload does not decrypt.
   uint32 sequence = 3;
 
   // Channel identifier associated with this communication session.
@@ -130,6 +163,9 @@ message DeRecMessage {
 
   // Timestamp indicating when the sender created this message.
   //
+  // The sender sets this to the same value as the inner message's
+  // `timestamp`; the receiver discards a message whose two timestamps differ.
+  //
   // This value is expressed in UTC and can be used for:
   //
   // - replay detection
@@ -142,12 +178,11 @@ message DeRecMessage {
 
   // Encrypted message payload.
   //
-  // This field contains the encrypted bytes of a serialized MessageBody.
-  // The encryption scheme and key material are defined by the pairing process
-  // and subsequent key management flows.
-  //
-  // Upon decryption, this field MUST deserialize into a valid MessageBody
-  // containing exactly one protocol message.
+  // This field contains the encrypted bytes of a serialized DeRecPayload,
+  // which carries exactly one protocol message. The encryption scheme and key
+  // material are defined by the pairing process and subsequent key management
+  // flows. The `PrePair` leg of pairing, sent before any key exists, carries
+  // the DeRecPayload unencrypted.
   bytes message = 6;
 
   // Application-supplied correlation token, echoed verbatim by the
@@ -210,4 +245,31 @@ message DeRecMessage {
       PrePairResponseMessage prePairResponseMessage = 17;
     }
   }
+}
+
+// The payload a DeRecMessage carries in `message`: one protocol message,
+// identified by name, and a copy of the envelope's protocol version.
+//
+// Fields 1 and 2 are those of google.protobuf.Any, so a reader that decodes
+// the payload as Any reads the same message and skips fields 3 and 4.
+//
+// The receiver checks that the copied version equals the envelope's
+// `protocolVersionMajor` and `protocolVersionMinor`, and discards the message
+// otherwise, as it does for the timestamp. The payload is encrypted and
+// authenticated, so the envelope's version cannot be changed undetected. A
+// payload from a release that writes no version reads as 0.0, the version
+// such a release puts on its envelope.
+message DeRecPayload {
+  // `type.derec.org/` followed by the message's name, e.g.
+  // `type.derec.org/StoreShareRequestMessage`.
+  string type_url = 1;
+
+  // The encoded protocol message.
+  bytes value = 2;
+
+  // Copy of the envelope's `protocolVersionMajor`.
+  uint32 protocolVersionMajor = 3;
+
+  // Copy of the envelope's `protocolVersionMinor`.
+  uint32 protocolVersionMinor = 4;
 }

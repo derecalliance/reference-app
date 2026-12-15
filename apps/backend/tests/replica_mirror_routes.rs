@@ -88,6 +88,7 @@ async fn spawn_helper(state: &Arc<Node>, name: &str) -> (Uuid, Addr<ProvisionedA
     state
         .runtime
         .spawn(&actor, &test_settings())
+        .await
         .expect("the actor starts");
 
     let addr = state
@@ -131,9 +132,12 @@ async fn register_source(state: &Arc<Node>) -> Source {
         threshold: 2,
         replica_id: Some(rand::random()),
         http_client: state.http_client.clone(),
-        pool: state.pool.clone(),
+        stores: derec_backend::infrastructure::actors::protocol::ProtocolStores::Sql(
+            state.pool.clone(),
+        ),
         actor_id: actor.id,
         local_delivery: None,
+        replay_guard: Default::default(),
     };
 
     Source {
@@ -263,14 +267,11 @@ async fn confirm(source: &mut Source, helper: &Addr<ProvisionedActor>, channel_i
         .get_fingerprint(channel)
         .await
         .expect("a completed pairing has a fingerprint");
-    assert!(
-        source
-            .protocol
-            .verify_fingerprint(channel, &fingerprint)
-            .await
-            .expect("the source confirms its side"),
-        "the source's own code matches"
-    );
+    source
+        .protocol
+        .verify_fingerprint(channel, &fingerprint)
+        .await
+        .expect("the source's own code matches");
 }
 
 /// Publish a secret and return the version the round carries.
@@ -284,6 +285,8 @@ async fn protect(source: &mut Source) -> u32 {
                 data: b"hunter2".to_vec(),
             }],
             description: None,
+            weights: Default::default(),
+            threshold: None,
         })
         .await
         .expect("the source publishes");

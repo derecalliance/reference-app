@@ -21,6 +21,7 @@ use tower_http::{
 };
 use tracing::{info, warn};
 
+use super::actors::protocol::ProtocolStoreBackend;
 use super::actors::runtime::{ActorThread, ActorThreadError};
 use super::bootstrap::Node;
 use super::config;
@@ -28,7 +29,9 @@ use super::state::AppState;
 use super::{db, grpc, recovery};
 use crate::handlers::{self, errors};
 use crate::middlewares::request_id;
-use crate::models::{DatabaseUrl, Defaults, NodeConfig, RelayAllowlist};
+use crate::models::{DatabaseUrl, Defaults, NodeConfig, RelayAllowlist, Role};
+use crate::repositories::sdk::postgres::PostgresProtocolStores;
+use crate::utils::errors::chain;
 
 /// How long an outbound connection to a peer may take to establish.
 ///
@@ -80,6 +83,10 @@ pub enum StartupError {
         source: std::io::Error,
         hint: String,
     },
+    /// A Postgres node's protocol stores (`derec-postgres-sqlx`) could not be
+    /// opened, or an actor's schema could not be migrated.
+    #[error("protocol stores error: {0}")]
+    ProtocolStores(String),
     #[error("could not build the outbound HTTP client: {0}")]
     HttpClient(#[source] reqwest::Error),
     #[error(transparent)]
@@ -92,6 +99,57 @@ fn hint_suffix(hint: &Option<String>) -> String {
     hint.as_ref()
         .map(|hint| format!("\n  hint: {hint}"))
         .unwrap_or_default()
+}
+
+/// Where this node's actors keep their protocol state: `derec-postgres-sqlx`
+/// when the database is Postgres, the app's own stores in `pool` otherwise.
+async fn open_protocol_stores(
+    database_url: &str,
+    pool: &sqlx::AnyPool,
+) -> Result<ProtocolStoreBackend, StartupError> {
+    let url = DatabaseUrl::from(database_url);
+    if !url.is_postgres() {
+        return Ok(ProtocolStoreBackend::Sql(pool.clone()));
+    }
+    let stores = PostgresProtocolStores::connect(url.as_str())
+        .await
+        .map_err(|e| StartupError::ProtocolStores(chain(&e)))?;
+    info!("protocol stores: derec-postgres-sqlx, one schema per actor");
+    Ok(ProtocolStoreBackend::Postgres {
+        stores: Arc::new(stores),
+        app: pool.clone(),
+    })
+}
+
+/// Create and migrate the protocol-store schema of every backend-run actor,
+/// before recovery builds any of their instances.
+///
+/// A failure stops the boot: an actor whose schema is behind would fail every
+/// store call it makes, far from the cause. Browser-run owners keep their
+/// protocol state in their tab and get no schema.
+async fn migrate_actor_schemas(node: &Node) -> Result<(), StartupError> {
+    let ProtocolStoreBackend::Postgres { stores, .. } = &node.protocol_stores else {
+        return Ok(());
+    };
+    let actors = node
+        .actors
+        .all()
+        .await
+        .map_err(|e| StartupError::ProtocolStores(format!("could not read the actors: {e}")))?;
+    let mut migrated = 0usize;
+    for actor in actors.iter().filter(|a| a.role == Role::Helper) {
+        stores.prepare(&actor.id).await.map_err(|e| {
+            StartupError::ProtocolStores(format!(
+                "migrating schema {} of actor {}: {}",
+                PostgresProtocolStores::schema_of(&actor.id),
+                actor.id,
+                chain(&e)
+            ))
+        })?;
+        migrated += 1;
+    }
+    info!(actors = migrated, "protocol store migrations applied");
+    Ok(())
 }
 
 /// Boot the node and serve it until a shutdown signal.
@@ -177,7 +235,15 @@ pub async fn run() -> Result<(), StartupError> {
 
     let (arbiter_handle, actor_thread) = ActorThread::start()?;
 
-    let node = Arc::new(Node::new(config, http_client, arbiter_handle, pool));
+    let protocol_stores = open_protocol_stores(&server.database_url, &pool).await?;
+    let node = Arc::new(Node::with_protocol_stores(
+        config,
+        http_client,
+        arbiter_handle,
+        pool,
+        protocol_stores,
+    ));
+    migrate_actor_schemas(&node).await?;
 
     // Turn the persisted rows back into a running node.
     let recovered = recovery::recover(&node).await;
@@ -346,7 +412,7 @@ fn warn_about_exposure(port: u16, defaults: &Defaults) {
         "This is a development tool with NO authentication. It listens on all interfaces \
          (HTTP port {port}{grpc}), allows cross-origin requests from any site, and serves \
          every channel's shared keys from GET /api/v1/actors. Anyone who can reach it can read \
-         and drive every vault on it. Run it only on a trusted machine or LAN; never expose \
+         and drive every secret on it. Run it only on a trusted machine or LAN; never expose \
          it to the internet."
     );
 }
@@ -473,7 +539,7 @@ pub fn build_router(state: AppState) -> Router {
     //
     // A fallback cannot shadow the API: every route above is an explicit path
     // and the API's own fallback answers everything under its prefix. There is
-    // no SPA rewrite because the app routes by hash (`#/vault/<id>`), which
+    // no SPA rewrite because the app routes by hash (`#/secret/<id>`), which
     // never reaches the server.
     let router = match state.config.loaded.settings.server.static_dir.as_str() {
         "" => router,

@@ -1,8 +1,8 @@
 [package]
 name = "derec-backend"
-version = "0.0.8-alpha.1"
+version = "1.0.0-alpha.5"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.95"
 description = "Thin backend for the DeRec reference app: actor registry, message relay and hosted helpers"
 license = "Apache-2.0"
 repository = "https://github.com/derecalliance/reference-app"
@@ -36,11 +36,17 @@ serde_json = { version = "1", features = ["raw_value"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 dashmap = "6"
 base64 = "0.22"
-# SDK. Plaintext endpoints are not a compile-time feature — they are
+# SDK, pinned exactly: a newer pre-release must be a deliberate upgrade. Plaintext
+# endpoints are not a compile-time feature — they are
 # `DeRecProtocolBuilder::with_unsafe_connection`, decided per instance at
 # runtime.
-derec-library = { version = "0.0.8", features = ["serde"] }
-derec-proto = "0.0.8"
+derec-library = { version = "=1.0.0-alpha.5", features = ["serde"] }
+derec-proto = "=1.0.0-alpha.5"
+# The protocol stores of a node whose database is Postgres. SQLite nodes keep
+# the app's own stores under `repositories/sdk`.
+derec-postgres-sqlx = "=1.0.0-alpha.5"
+# Keys the replay log on a digest of each envelope's encrypted payload.
+sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rand = "0.8"
 # Operator-supplied defaults for the front end, read from a mounted config file.
@@ -61,7 +67,7 @@ actix-rt = "2"
 # Envelope decoding: inbound messages are routed to a per-secret protocol
 # instance by the cleartext `channel_id` on the DeRecMessage envelope.
 prost = "0.14.4"
-# gRPC transport. Versions match the library's own `smoke-tests/grpc`, which
+# gRPC transport. Versions match the library's own `e2e-tests/grpc`, which
 # keeps one `DeRecMessage` in the build rather than a duplicate definition.
 tonic = "0.14.6"
 tonic-prost = "0.14.6"

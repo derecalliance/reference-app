@@ -8,28 +8,138 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use derec_library::protocol::types::Timeouts;
-use derec_library::protocol::{AutoAcceptPolicy, DeRecProtocolBuilder, ExpiredChannelCleanup};
+use derec_library::protocol::{
+    AutoAcceptPolicy, DeRecChannelStore, DeRecProtocolBuilder, DeRecSecretStore, DeRecShareStore,
+    DeRecStateStore, DeRecStores, DeRecUserSecretStore, ExpiredChannelCleanup, IntoDeRecStores,
+    KeyRotation,
+};
+use derec_postgres_sqlx::{PostgresStores, PostgresStoresError};
 use uuid::Uuid;
 
+use super::PAIRING_LIFETIME_SECS;
+use crate::infrastructure::replay::ReplayGuard;
 use crate::infrastructure::transport::{CompositeTransport, GrpcTransport, HttpTransport};
 use crate::models::{Transport, UnpairAck};
+use crate::repositories::sdk::postgres::PostgresProtocolStores;
 use crate::repositories::sdk::{
-    channel::SqlChannelStore, secret::SqlSecretStore, share::SqlShareStore, state::SqlStateStore,
+    channel::SqlChannelStore,
+    secret::SqlSecretStore,
+    share::{AppRulesShareStore, SqlShareStore},
+    state::SqlStateStore,
     user_secret::SqlUserSecretStore,
 };
 use crate::services::delivery::LocalDelivery;
 
+/// The channel store of an actor's instance, whichever engine backs it.
+pub type ChannelStore = Box<dyn DeRecChannelStore + Send + Sync>;
+/// The share store of an actor's instance, whichever engine backs it.
+pub type ShareStore = Box<dyn DeRecShareStore + Send + Sync>;
+/// The secret store of an actor's instance, whichever engine backs it.
+pub type SecretStore = Box<dyn DeRecSecretStore + Send + Sync>;
+/// The user-secret store of an actor's instance, whichever engine backs it.
+pub type UserSecretStore = Box<dyn DeRecUserSecretStore + Send + Sync>;
+/// The state store of an actor's instance, whichever engine backs it.
+pub type StateStore = Box<dyn DeRecStateStore + Send + Sync>;
+
 /// The protocol type every actor runs.
 ///
 /// Parameter order is channel, share, secret, user-secret, state, transport.
+/// The stores are boxed so one type serves both engines: the app's own SQL
+/// stores on SQLite, `derec-postgres-sqlx` on Postgres.
 pub type ActorProtocol = derec_library::protocol::DeRecProtocol<
-    SqlChannelStore,
-    SqlShareStore,
-    SqlSecretStore,
-    SqlUserSecretStore,
-    SqlStateStore,
+    ChannelStore,
+    ShareStore,
+    SecretStore,
+    UserSecretStore,
+    StateStore,
     CompositeTransport,
 >;
+
+/// Where one actor's protocol instances keep their state.
+#[derive(Clone)]
+pub enum ProtocolStores {
+    /// The app's own stores over the node's pool, partitioned by `actor_id`.
+    /// What a SQLite node runs.
+    Sql(sqlx::AnyPool),
+    /// `derec-postgres-sqlx`, in this actor's own schema (see
+    /// [`PostgresProtocolStores`]). What a Postgres node runs.
+    Postgres {
+        stores: PostgresStores,
+        /// The app's own database, for the simulated helper faults the
+        /// plugin's share store cannot know (see [`AppRulesShareStore`]).
+        app: sqlx::AnyPool,
+    },
+}
+
+impl ProtocolStores {
+    /// The five stores for an instance of `actor_id`.
+    fn bundle(
+        &self,
+        actor_id: &Uuid,
+    ) -> DeRecStores<ChannelStore, ShareStore, SecretStore, UserSecretStore, StateStore> {
+        match self {
+            Self::Sql(pool) => {
+                let actor = actor_id.to_string();
+                DeRecStores {
+                    channels: Box::new(SqlChannelStore::new(pool.clone(), &actor)),
+                    shares: Box::new(SqlShareStore::new(pool.clone(), &actor)),
+                    secrets: Box::new(SqlSecretStore::new(pool.clone(), &actor)),
+                    user_secrets: Box::new(SqlUserSecretStore::new(pool.clone(), &actor)),
+                    state: Box::new(SqlStateStore::new(pool.clone(), &actor)),
+                }
+            }
+            Self::Postgres { stores: pg, app } => {
+                let stores = pg.clone().into_stores();
+                DeRecStores {
+                    channels: Box::new(stores.channels),
+                    // The app's simulated helper faults sit on the share
+                    // store, whatever stores the shares.
+                    shares: Box::new(AppRulesShareStore::new(
+                        stores.shares,
+                        app.clone(),
+                        actor_id.to_string(),
+                    )),
+                    secrets: Box::new(stores.secrets),
+                    user_secrets: Box::new(stores.user_secrets),
+                    state: Box::new(stores.state),
+                }
+            }
+        }
+    }
+}
+
+/// Where every actor on this node keeps its protocol state: the engine the
+/// node's database URL names.
+#[derive(Clone)]
+pub enum ProtocolStoreBackend {
+    /// The app's own stores, over the node's `AnyPool`.
+    Sql(sqlx::AnyPool),
+    /// `derec-postgres-sqlx`, one schema per actor, beside the app's own
+    /// database.
+    Postgres {
+        stores: Arc<PostgresProtocolStores>,
+        app: sqlx::AnyPool,
+    },
+}
+
+impl ProtocolStoreBackend {
+    /// `actor_id`'s stores, creating and migrating its Postgres schema first
+    /// if it has none yet.
+    pub async fn for_actor(&self, actor_id: &Uuid) -> Result<ProtocolStores, PostgresStoresError> {
+        match self {
+            Self::Sql(pool) => Ok(ProtocolStores::Sql(pool.clone())),
+            Self::Postgres { stores, app } => {
+                stores
+                    .prepare(actor_id)
+                    .await
+                    .map(|stores| ProtocolStores::Postgres {
+                        stores,
+                        app: app.clone(),
+                    })
+            }
+        }
+    }
+}
 
 /// Everything needed to build this actor's protocol instance.
 #[derive(Clone)]
@@ -38,7 +148,7 @@ pub struct ProtocolConfig {
     /// the same instance and carry their own Owner's id on each share record.
     /// On a config clone that builds or rebuilds a *replica* instance this is
     /// instead the mirrored owner's secret, because a replica instance is bound
-    /// to the vault it mirrors rather than to this actor's own.
+    /// to the secret it mirrors rather than to this actor's own.
     pub secret_id: u64,
     /// Every endpoint this actor advertises, in preference order.
     pub own_transports: Vec<Transport>,
@@ -50,11 +160,11 @@ pub struct ProtocolConfig {
     /// any replica-mode pairing; `None` for plain participants.
     pub replica_id: Option<u64>,
     pub http_client: reqwest::Client,
-    /// The database every store for this instance reads and writes.
+    /// Where every store for this instance reads and writes.
     ///
     /// A handle, like `http_client` beside it — cloning shares connections
     /// rather than opening them, so an actor owning one costs nothing.
-    pub pool: sqlx::AnyPool,
+    pub stores: ProtocolStores,
     /// The actor these stores belong to.
     ///
     /// Part of every store's key alongside `secret_id`, because `secret_id`
@@ -71,22 +181,35 @@ pub struct ProtocolConfig {
     /// in-process instead of dialled. `None` for an instance built outside a
     /// node, as test fixtures standing in for a browser are.
     pub local_delivery: Option<Arc<dyn LocalDelivery>>,
+    /// The actor's log of messages it sent or accepted, shared by its
+    /// transport and its inbound path, and by every instance it runs — see
+    /// [`ReplayGuard`].
+    pub replay_guard: Arc<ReplayGuard>,
 }
 
 /// The settings half of the builder chain, shared by fresh construction and
 /// in-place rebuild.
 ///
-/// Stores are *not* set here, and neither is the own-transport URI: those
-/// setters are the ones that move the builder's typestate, so a helper generic
-/// over the slots cannot call them. A fresh instance gets empty stores, a
-/// rebuild moves the live ones across — everything else is identical, and
-/// keeping it in one place is what stops a settings change from being applied
-/// to one path and forgotten in the other.
-fn configure_builder<Cs, Sh, Se, Us, St, T, O>(
-    builder: DeRecProtocolBuilder<Cs, Sh, Se, Us, St, T, O>,
+/// Stores and the transport are *not* set here: those setters are the ones
+/// that move the builder's typestate, so a helper generic over the slots
+/// cannot call them. A fresh instance gets empty stores, a rebuild moves the
+/// live ones across — everything else is identical, and keeping it in one
+/// place is what stops a settings change from being applied to one path and
+/// forgotten in the other.
+fn configure_builder<Cs, Sh, Se, Us, St, T>(
+    builder: DeRecProtocolBuilder<Cs, Sh, Se, Us, St, T>,
     config: &ProtocolConfig,
-) -> DeRecProtocolBuilder<Cs, Sh, Se, Us, St, T, O> {
+) -> DeRecProtocolBuilder<Cs, Sh, Se, Us, St, T> {
     let builder = builder
+        // The singular setter is deprecated; the whole list is what gets
+        // advertised in `supportedTransports` at pairing.
+        .with_own_transports(
+            config
+                .own_transports
+                .iter()
+                .map(|t| t.uri.as_str())
+                .collect::<Vec<_>>(),
+        )
         // Derived, not hardcoded: serving every advertised endpoint over a
         // secure scheme turns the guardrail back on by itself.
         //
@@ -112,6 +235,7 @@ fn configure_builder<Cs, Sh, Se, Us, St, T, O>(
             // `PENDING_CHANNEL_TTL_SECS` — see that constant for why the
             // default is unusable once fingerprint-gated pairing is in play.
             expired_channels: ExpiredChannelCleanup::Disabled,
+            pairing: Duration::from_secs(PAIRING_LIFETIME_SECS),
             ..Timeouts::default()
         })
         .with_communication_info(config.communication_info.clone())
@@ -123,6 +247,12 @@ fn configure_builder<Cs, Sh, Se, Us, St, T, O>(
         // side of an interop test. An unattended fixture also has no user to
         // decide otherwise, which is the case the default (`false`) exists for.
         .with_auto_respond_on_failure(true)
+        // Advertise that these actors follow key rotation. A helper never
+        // starts one, so for a helper channel this only lets an owner that
+        // opted in move it forward; `Off` would advertise `disabled` and keep
+        // every owner's channel to the pool on its pairing key. `Required`
+        // would refuse owners that do not rotate, which a fixture must not.
+        .with_key_rotation(KeyRotation::Preferred)
         .with_auto_accept(AutoAcceptPolicy::all());
 
     match config.replica_id {
@@ -137,26 +267,10 @@ fn configure_builder<Cs, Sh, Se, Us, St, T, O>(
 /// prompt, so every inbound action is auto-accepted by the library rather than
 /// by a hand-rolled accept loop.
 pub fn build_protocol(config: &ProtocolConfig) -> Result<ActorProtocol, derec_library::Error> {
-    // Every store is keyed by this alongside `secret_id`; see `ProtocolConfig`.
-    let actor = config.actor_id.to_string();
-    let actor = actor.as_str();
-
+    // Every store is scoped to this actor; see `ProtocolConfig::actor_id`.
     let builder = DeRecProtocolBuilder::new(config.secret_id)
-        .with_channel_store(SqlChannelStore::new(config.pool.clone(), actor))
-        .with_share_store(SqlShareStore::new(config.pool.clone(), actor))
-        .with_secret_store(SqlSecretStore::new(config.pool.clone(), actor))
-        .with_user_secret_store(SqlUserSecretStore::new(config.pool.clone(), actor))
-        .with_state_store(SqlStateStore::new(config.pool.clone(), actor))
-        .with_transport(transport_for(config))
-        // The singular setter is deprecated; the whole list is what gets
-        // advertised in `supportedTransports` at pairing.
-        .with_own_transports(
-            config
-                .own_transports
-                .iter()
-                .map(|t| t.uri.as_str())
-                .collect::<Vec<_>>(),
-        );
+        .with_stores(config.stores.bundle(&config.actor_id))
+        .with_transport(transport_for(config));
 
     configure_builder(builder, config).build()
 }
@@ -168,7 +282,8 @@ fn transport_for(config: &ProtocolConfig) -> CompositeTransport {
         // Stamped with this actor, so when the peer is another actor on
         // this node the shared gRPC ingress can tell the two ends apart.
         GrpcTransport::for_actor(config.actor_id),
-    );
+    )
+    .remembering_sends_in(Arc::clone(&config.replay_guard));
     match &config.local_delivery {
         Some(local) => transport.delivering_locally_on(Arc::clone(local)),
         None => transport,
@@ -250,9 +365,10 @@ mod tests {
             threshold: 2,
             replica_id: Some(0xAB),
             http_client: reqwest::Client::new(),
-            pool,
+            stores: ProtocolStores::Sql(pool),
             actor_id: uuid::Uuid::new_v4(),
             local_delivery: None,
+            replay_guard: Default::default(),
         }
     }
 
@@ -276,7 +392,7 @@ mod tests {
             .save(
                 SECRET_ID,
                 ChannelId(CHANNEL_ID),
-                SecretValue::SharedKey(SHARED_KEY),
+                SecretValue::SharedKey(SHARED_KEY.into()),
             )
             .await
             .expect("the in-memory secret store accepts a shared key");
@@ -310,7 +426,7 @@ mod tests {
             .await
             .expect("the store is readable");
         assert!(
-            matches!(stored, Some(SecretValue::SharedKey(key)) if key == SHARED_KEY),
+            matches!(stored, Some(SecretValue::SharedKey(key)) if key == SHARED_KEY.into()),
             "the instance handed back must still see the key it stored"
         );
     }

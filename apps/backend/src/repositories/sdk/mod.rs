@@ -3,6 +3,10 @@
 
 //! SQL-backed implementations of the SDK store traits.
 //!
+//! These serve a SQLite node. A Postgres node uses `derec-postgres-sqlx`
+//! instead, one schema per actor ([`postgres`]); the tables these write stay
+//! in its schema unused.
+//!
 //! These are repositories already: the SDK's `DeRec*Store` traits are their
 //! ports, and the protocol instances are their only callers. The app's own
 //! queries over the same tables live in [`crate::repositories`] beside the
@@ -33,6 +37,7 @@ pub mod channel;
 /// in `tests/` so the SQL stores and the in-memory control set under
 /// `tests/support` run the identical assertions.
 pub mod conformance;
+pub mod postgres;
 pub mod secret;
 pub mod share;
 pub mod state;
