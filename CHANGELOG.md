@@ -10,7 +10,7 @@ release rather than a different setting. Pre-releases of a version carry a
 suffix (`0.0.8-alpha.1`, `-beta.N`, `-rc.N`); built against a pre-release SDK,
 the app carries that SDK's version (`1.0.0-alpha.5`).
 
-## [1.0.0-alpha.5] — unreleased
+## [1.0.0-alpha.5] — 2026-12-15
 
 First release. Both halves are built against DeRec SDK **1.0.0-alpha.5**
 (`derec-library` / `derec-proto` / `derec-postgres-sqlx` `=1.0.0-alpha.5` on
