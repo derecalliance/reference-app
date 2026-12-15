@@ -21,7 +21,7 @@
 //! `SecretValue` derives only `Clone` — no `Debug` — so its mismatches are
 //! reported with written-out messages rather than `{:?}`.
 
-use derec_library::protocol::types::{ChannelStatus, HelperFilter};
+use derec_library::protocol::types::{ChannelStatus, HelperFilter, KeyRing, SharingRoundState};
 use derec_library::protocol::{
     ChannelQuery, ChannelRecord, DeRecChannelStore, DeRecSecretStore, DeRecShareStore,
     DeRecStateStore, DeRecUserSecretStore, HelperChannel, SecretKind, SecretValue, Share,
@@ -44,14 +44,16 @@ pub const SECRET_B: u64 = 22;
 fn helper_channel(channel_id: u64) -> HelperChannel {
     HelperChannel {
         channel_id: ChannelId(channel_id),
-        transports: vec![derec_proto::TransportProtocol {
+        transports: derec_proto::TransportProtocol {
             uri: format!("https://example.test/derec/{channel_id}"),
             protocol: derec_proto::Protocol::Https as i32,
-        }],
+        }
+        .into(),
         communication_info: Default::default(),
         peer_role: derec_proto::SenderKind::Owner,
         status: ChannelStatus::Paired,
         created_at: 0,
+        weight: 1,
     }
 }
 
@@ -242,6 +244,46 @@ pub async fn channel_store_conforms<S: DeRecChannelStore>(store: &mut S) {
             .expect("remove"),
         "removing an absent channel reports false"
     );
+
+    // SDK 1.0 batch calls: `save` and `remove` per entry, in one call.
+    store
+        .save_many(
+            SECRET_A,
+            vec![
+                ChannelRecord::Helper(helper_channel(41)),
+                ChannelRecord::Helper(helper_channel(HIGH_ID - 1)),
+            ],
+        )
+        .await
+        .expect("save_many");
+    for id in [41, HIGH_ID - 1] {
+        assert!(
+            store
+                .load(SECRET_A, query(id))
+                .await
+                .expect("readable")
+                .is_some(),
+            "save_many must store every record"
+        );
+    }
+    store
+        .save_many(SECRET_A, Vec::new())
+        .await
+        .expect("an empty save_many writes nothing");
+    store
+        .remove_many(SECRET_A, &[query(41), query(HIGH_ID - 1), query(9_999)])
+        .await
+        .expect("remove_many skips what is not stored");
+    for id in [41, HIGH_ID - 1] {
+        assert!(
+            store
+                .load(SECRET_A, query(id))
+                .await
+                .expect("readable")
+                .is_none(),
+            "remove_many must remove every record it names"
+        );
+    }
 }
 
 /// Every `DeRecShareStore` behaviour the protocol relies on.
@@ -267,6 +309,8 @@ pub async fn share_store_conforms<S: DeRecShareStore>(store: &mut S) {
                     secret_id: SECRET_A,
                     version,
                     bytes: vec![version as u8, 0xff, 0x00],
+                    subshares: Some(version),
+                    threshold: Some(2),
                 },
             )
             .await
@@ -294,6 +338,11 @@ pub async fn share_store_conforms<S: DeRecShareStore>(store: &mut S) {
         vec![3u8, 0xff, 0x00],
         "share bytes must round-trip exactly, including 0xff and 0x00"
     );
+    // SDK 0.0.9: the owner's per-version subshare count and threshold are
+    // stored on its copy and must come back unchanged — recoverability of an
+    // old version is judged from them.
+    assert_eq!(three.subshares, Some(3), "subshares must round-trip");
+    assert_eq!(three.threshold, Some(2), "threshold must round-trip");
 
     // An explicit version filter narrows; an empty one means "every version".
     let filtered = store.load(SECRET_A, channel, &[2]).await.expect("readable");
@@ -316,6 +365,8 @@ pub async fn share_store_conforms<S: DeRecShareStore>(store: &mut S) {
                 secret_id: SECRET_B,
                 version: 9,
                 bytes: vec![9],
+                subshares: None,
+                threshold: None,
             },
         )
         .await
@@ -323,6 +374,11 @@ pub async fn share_store_conforms<S: DeRecShareStore>(store: &mut S) {
 
     let foreign = store.load(SECRET_A, channel, &[9]).await.expect("readable");
     assert_eq!(foreign.len(), 1, "the share is filed under the partition");
+    assert_eq!(
+        (foreign[0].subshares, foreign[0].threshold),
+        (None, None),
+        "a share stored without a count reads back without one, never 0"
+    );
     assert_eq!(
         foreign[0].secret_id, SECRET_B,
         "a share's own secret_id must round-trip, not be replaced by the \
@@ -349,13 +405,63 @@ pub async fn share_store_conforms<S: DeRecShareStore>(store: &mut S) {
             .is_empty(),
         "removing the channel removes its shares"
     );
+
+    // SDK 1.0 batch calls, on channels of their own.
+    let (left, right) = (ChannelId(HIGH_ID - 10), ChannelId(42));
+    let share = |version: u32| Share {
+        secret_id: SECRET_A,
+        version,
+        bytes: vec![version as u8],
+        subshares: None,
+        threshold: None,
+    };
+    store
+        .save_many(
+            SECRET_A,
+            vec![(left, share(1)), (left, share(2)), (right, share(2))],
+        )
+        .await
+        .expect("save_many");
+    let mut both = store
+        .load_many(SECRET_A, &[left, right], &[2])
+        .await
+        .expect("readable");
+    both.sort_by_key(|(channel, _)| channel.0);
+    assert_eq!(
+        both.iter()
+            .map(|(channel, share)| (channel.0, share.version))
+            .collect::<Vec<_>>(),
+        vec![(42, 2), (HIGH_ID - 10, 2)],
+        "load_many must name the channel each share is stored under"
+    );
+    store
+        .remove_versions_many(SECRET_A, &[(left, vec![1, 2]), (right, Vec::new())])
+        .await
+        .expect("remove_versions_many");
+    assert!(
+        store
+            .load(SECRET_A, left, &[])
+            .await
+            .expect("readable")
+            .is_empty(),
+        "remove_versions_many must drop every listed version"
+    );
+    assert_eq!(
+        store
+            .load(SECRET_A, right, &[])
+            .await
+            .expect("readable")
+            .len(),
+        1,
+        "an empty version list removes nothing"
+    );
 }
 
 /// `remove_versions` drops exactly the named versions of one channel, and is
 /// idempotent.
 ///
-/// A helper applies an owner's `keepList` through this, deleting every version
-/// the list leaves out — so removing too much here loses shares the owner still
+/// A helper applies an owner's `keepVersion` through this, deleting every
+/// version it leaves out — so removing too much here loses shares the owner still
 /// counts on, on other channels or other secrets above all.
 ///
 /// Expects `channel` under `SECRET_A` to hold versions 1, 2, 3 and 9, as
@@ -371,6 +477,8 @@ async fn remove_versions_conforms<S: DeRecShareStore>(store: &mut S, channel: Ch
                     secret_id: partition,
                     version: 1,
                     bytes: vec![1],
+                    subshares: None,
+                    threshold: None,
                 },
             )
             .await
@@ -459,6 +567,7 @@ pub async fn user_secret_store_conforms<S: DeRecUserSecretStore>(store: &mut S) 
                 secrets: Vec::new(),
                 description: Some("first".to_owned()),
                 author_replica_id: None,
+                threshold: Some(3),
             },
         )
         .await
@@ -471,6 +580,11 @@ pub async fn user_secret_store_conforms<S: DeRecUserSecretStore>(store: &mut S) 
         .expect("saved snapshot");
     assert_eq!(loaded.version, 4);
     assert_eq!(loaded.description.as_deref(), Some("first"));
+    assert_eq!(
+        loaded.threshold,
+        Some(3),
+        "the snapshot's threshold must round-trip"
+    );
 
     // save_latest replaces rather than accumulating.
     store
@@ -481,6 +595,7 @@ pub async fn user_secret_store_conforms<S: DeRecUserSecretStore>(store: &mut S) 
                 secrets: Vec::new(),
                 description: Some("second".to_owned()),
                 author_replica_id: None,
+                threshold: None,
             },
         )
         .await
@@ -534,7 +649,7 @@ pub async fn secret_store_conforms<S: DeRecSecretStore>(store: &mut S) {
     );
 
     store
-        .save(SECRET_A, channel, SecretValue::SharedKey([7u8; 32]))
+        .save(SECRET_A, channel, SecretValue::SharedKey([7u8; 32].into()))
         .await
         .expect("save");
 
@@ -544,7 +659,9 @@ pub async fn secret_store_conforms<S: DeRecSecretStore>(store: &mut S) {
         .expect("readable")
         .expect("a saved secret loads")
     {
-        SecretValue::SharedKey(key) => assert_eq!(key, [7u8; 32], "key must round-trip exactly"),
+        SecretValue::SharedKey(key) => {
+            assert_eq!(key, [7u8; 32].into(), "key must round-trip exactly")
+        }
         _ => panic!("expected a shared key, got another secret kind"),
     }
 
@@ -570,7 +687,7 @@ pub async fn secret_store_conforms<S: DeRecSecretStore>(store: &mut S) {
 
     // Save is upsert.
     store
-        .save(SECRET_A, channel, SecretValue::SharedKey([9u8; 32]))
+        .save(SECRET_A, channel, SecretValue::SharedKey([9u8; 32].into()))
         .await
         .expect("save");
     match store
@@ -579,7 +696,9 @@ pub async fn secret_store_conforms<S: DeRecSecretStore>(store: &mut S) {
         .expect("readable")
         .expect("still present")
     {
-        SecretValue::SharedKey(key) => assert_eq!(key, [9u8; 32], "save must replace in place"),
+        SecretValue::SharedKey(key) => {
+            assert_eq!(key, [9u8; 32].into(), "save must replace in place")
+        }
         _ => panic!("expected a shared key, got another secret kind"),
     }
 
@@ -594,6 +713,63 @@ pub async fn secret_store_conforms<S: DeRecSecretStore>(store: &mut S) {
             .expect("readable")
             .is_none(),
         "remove must clear the row"
+    );
+
+    // SDK 1.0: a key ring is a fourth kind, beside the shared key it mirrors,
+    // and the batch calls are `save` and `remove` per entry.
+    let ring_channel = ChannelId(HIGH_ID - 3);
+    let ring = KeyRing::from_parts(
+        1,
+        [5u8; 32].into(),
+        vec![(3, 0)],
+        vec![(0, [4u8; 32].into())],
+    )
+    .expect("a valid key ring");
+    store
+        .save_many(
+            SECRET_A,
+            vec![
+                (ring_channel, SecretValue::SharedKey([5u8; 32].into())),
+                (ring_channel, SecretValue::KeyRing(ring)),
+            ],
+        )
+        .await
+        .expect("save_many");
+    for kind in [SecretKind::SharedKey, SecretKind::KeyRing] {
+        assert!(
+            store
+                .load(SECRET_A, ring_channel, kind)
+                .await
+                .expect("readable")
+                .is_some(),
+            "save_many must store every entry, the key ring as its own kind"
+        );
+    }
+    store
+        .remove_many(
+            SECRET_A,
+            &[
+                (ring_channel, SecretKind::KeyRing),
+                (ring_channel, SecretKind::PairingContact),
+            ],
+        )
+        .await
+        .expect("remove_many skips what is not stored");
+    assert!(
+        store
+            .load(SECRET_A, ring_channel, SecretKind::KeyRing)
+            .await
+            .expect("readable")
+            .is_none(),
+        "remove_many must clear the rows it names"
+    );
+    assert!(
+        store
+            .load(SECRET_A, ring_channel, SecretKind::SharedKey)
+            .await
+            .expect("readable")
+            .is_some(),
+        "remove_many must leave other kinds alone"
     );
 }
 
@@ -676,4 +852,62 @@ pub async fn state_store_conforms<S: DeRecStateStore>(
         !store.remove(SECRET_A, key).await.expect("remove"),
         "removing an absent item reports false"
     );
+
+    // SDK 1.0 batch calls: `save` and `remove` per entry, in one call.
+    let (third, fourth) = (state_item(3), state_item(4));
+    let keys = [third.key(), fourth.key()];
+    store
+        .save_many(SECRET_A, vec![third, fourth])
+        .await
+        .expect("save_many");
+    for key in &keys {
+        assert!(
+            store
+                .load(SECRET_A, key.clone())
+                .await
+                .expect("readable")
+                .is_some(),
+            "save_many must store every item"
+        );
+    }
+    store
+        .remove_many(SECRET_A, &keys)
+        .await
+        .expect("remove_many");
+    for key in &keys {
+        assert!(
+            store
+                .load(SECRET_A, key.clone())
+                .await
+                .expect("readable")
+                .is_none(),
+            "remove_many must remove every item it names"
+        );
+    }
+
+    // A closed sharing round keeps its outcome: the library chooses later
+    // rounds' `keepVersion` from it (SDK 1.0.0-alpha.5).
+    let closed = StateItem::SharingRound(Box::new(SharingRoundState {
+        version: 4,
+        pending: Default::default(),
+        confirmed: Default::default(),
+        failed: Default::default(),
+        pending_replicas: Default::default(),
+        synced_replicas: Default::default(),
+        behind_replicas: Default::default(),
+        started_at: 1_700_000_000,
+        keep_version: Some(3),
+        threshold: Some(2),
+        threshold_met: Some(false),
+    }));
+    let key = closed.key();
+    store.save(SECRET_A, closed).await.expect("save");
+    match store.load(SECRET_A, key).await.expect("readable") {
+        Some(StateItem::SharingRound(round)) => assert_eq!(
+            round.threshold_met,
+            Some(false),
+            "a closed round's outcome must round-trip"
+        ),
+        other => panic!("expected a sharing round, got {other:?}"),
+    }
 }

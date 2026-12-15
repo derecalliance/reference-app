@@ -4,8 +4,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   acceptFingerprintMatch,
-  type AdoptableInstance,
-  adoptedVaultState,
+  adoptedSecretState,
   adoptionSourceLabel,
   adoptReplicaSecret,
   type AutomaticReplicaSyncOutcome,
@@ -39,7 +38,6 @@ import {
   type ReplicaFirstSyncTrigger,
   type ReplicaProtocol,
   replicasAwaitingFirstSync,
-  type ReplicaSecretPayload,
   type ReplicaState,
   type ReplicaStatus,
   type ReplicaSyncReason,
@@ -51,7 +49,6 @@ import {
 } from './replicaFlows'
 import { getOrCreateReplicaId } from './replicaIdentity'
 import type { BEActorWithStatus } from './api'
-import type { DeRecEvent } from '@derec-alliance/web'
 
 describe('nextReplicaStatus', () => {
   // `localConfirmed` is set on — and only on — a `verifyFingerprint` that
@@ -292,14 +289,14 @@ describe('formatFingerprint', () => {
 })
 
 describe('mirrored payload shape (spec risk R1)', () => {
-  it('keeps the mirrored secret identical to what recovery produces', () => {
+  it('keeps the mirrored secret passable to restore, field for field', () => {
     // The real assertion is the type of `REPLICA_PAYLOAD_MIRRORS_RECOVERY`,
-    // which only inhabits `true` when `ReplicaSecretReceived['secret']` and
-    // `SecretRecovered['secret']` are exactly the same type. If a WASM rebuild
-    // ever diverges them, its declared type becomes `false` and `typecheck`
-    // fails at the declaration. This asserts the value so the guard is also
-    // reachable from the suite rather than being dead-looking code.
-    expect(REPLICA_PAYLOAD_MIRRORS_RECOVERY).toBe(true)
+    // which only inhabits `[true, true, true, true]` while a mirrored secret is
+    // assignable to `SecretRecovered['secret']` and has the same fields at every
+    // level. If a WASM rebuild ever diverges them, an element's type becomes
+    // `false` and `typecheck` fails at the declaration. This asserts the value
+    // so the guard is also reachable from the suite rather than dead-looking.
+    expect(REPLICA_PAYLOAD_MIRRORS_RECOVERY).toEqual([true, true, true, true])
   })
 })
 
@@ -336,7 +333,7 @@ describe('mergeReplicaSecretReceipt', () => {
       fromReplicaId: 'a1',
       secretId: '42',
       version,
-      secret: { helpers: [], secrets: [] },
+      payload: { helpers: [], secrets: [] },
       shares: [],
       ...overrides,
     }
@@ -380,7 +377,7 @@ describe('adoptionSourceLabel', () => {
       fromReplicaId: 'ff01',
       secretId,
       version: 1,
-      secret: { helpers: [], secrets: [] },
+      payload: { helpers: [], secrets: [] },
       shares: [],
     }
   }
@@ -547,15 +544,16 @@ describe('clearReplicaState', () => {
 
 describe('adoptReplicaSecret', () => {
   const NAMESPACE = 'owner:this-device'
+  const OWN_SECRET_ID = '17'
   const OWN_REPLICA_ID = 0x1234n
 
   const config: ReplicaAdoptionProtocolConfig = {
     ownTransportUri: 'https://example.test/mailbox',
     communicationInfo: { name: 'This device' },
     threshold: 2,
-    keepList: () => null,
     timeoutSecs: 300,
     unpairAck: 'required',
+    keyRotation: 'off',
   }
 
   const adoption: PendingReplicaAdoption = {
@@ -564,68 +562,32 @@ describe('adoptReplicaSecret', () => {
     // The *source's* secret id — deliberately not this device's own.
     secretId: '42',
     version: 7,
-    secret: { helpers: [], secrets: [] },
+    payload: {
+      helpers: [{ channel_id: '901', transports: [], shared_key: new Uint8Array(32) }],
+      secrets: [],
+    },
     shares: [],
   }
 
   interface Harness {
     deps: ReplicaAdoptionDeps
     calls: string[]
-    /** Namespaces passed to `clearNamespace`, in order. */
-    wiped: string[]
+    rebinds: Array<{ namespace: string; from: string; to: string; helperChannelIds: readonly string[] }>
     buildParams: ReplicaAdoptionInstanceParams[]
-    /** Whether the wipe had already happened when the instance was built. */
-    wipedBeforeBuild: boolean
-    /** Whether the wipe had already happened when `restore` ran. */
-    wipedBeforeRestore: boolean
-    restoreCalls: Array<{ secretId: string; version: number }>
-    /** The payloads `restore` was actually handed, to assert their byte types. */
-    restoredSecrets: ReplicaSecretPayload[]
-    /** Tracking-share writes, to assert they happen and in what order. */
-    savedShares: Array<{ count: number; secretId: string; version: number }>
-    drained: DeRecEvent[]
   }
 
-  function harness(
-    restoreOutcome: () => Promise<DeRecEvent[]>,
-    onEventImpl?: (event: DeRecEvent) => void,
-  ): Harness {
+  function harness(rebind: () => void = () => {}): Harness {
     const state: Harness = {
-      deps: {
-        clearNamespace: () => {},
-        clearReplicaBookkeeping: () => {},
-        getReplicaId: () => OWN_REPLICA_ID,
-        buildInstance: () => ({ protocol: { restore: async () => [] } }),
-        onEvent: () => {},
-      saveTrackingShares: async () => {},
-      },
       calls: [],
-      wiped: [],
+      rebinds: [],
       buildParams: [],
-      wipedBeforeBuild: false,
-      wipedBeforeRestore: false,
-      restoreCalls: [],
-      restoredSecrets: [],
-      savedShares: [],
-      drained: [],
+      deps: undefined as unknown as ReplicaAdoptionDeps,
     }
-
-    const instance: AdoptableInstance = {
-      protocol: {
-        restore: (secret, version) => {
-          state.calls.push('restore')
-          state.wipedBeforeRestore = state.wiped.length > 0
-          state.restoreCalls.push({ secretId: state.buildParams.at(-1)?.secretId ?? '', version })
-          state.restoredSecrets.push(secret)
-          return restoreOutcome()
-        },
-      },
-    }
-
     state.deps = {
-      clearNamespace: ns => {
-        state.calls.push('clearNamespace')
-        state.wiped.push(ns)
+      rebindPartition: (namespace, from, to, roster) => {
+        state.calls.push('rebindPartition')
+        state.rebinds.push({ namespace, from, to, helperChannelIds: roster.helperChannelIds })
+        rebind()
       },
       clearReplicaBookkeeping: () => {
         state.calls.push('clearReplicaBookkeeping')
@@ -636,234 +598,86 @@ describe('adoptReplicaSecret', () => {
       },
       buildInstance: params => {
         state.calls.push('buildInstance')
-        state.wipedBeforeBuild = state.wiped.length > 0
         state.buildParams.push(params)
-        return instance
-      },
-      saveTrackingShares: async (shares, secretId, version) => {
-        state.calls.push('saveTrackingShares')
-        state.savedShares.push({ count: shares.length, secretId, version })
-      },
-      onEvent: event => {
-        state.calls.push(`onEvent:${event.type}`)
-        state.drained.push(event)
-        onEventImpl?.(event)
+        return {}
       },
     }
-
     return state
   }
 
-  const unpaired = (channelId: string): DeRecEvent => ({ type: 'Unpaired', channel_id: channelId })
+  const adopt = (h: Harness, offer: PendingReplicaAdoption = adoption) =>
+    adoptReplicaSecret({ adoption: offer, namespace: NAMESPACE, ownSecretId: OWN_SECRET_ID, config, deps: h.deps })
 
   it('rejects an unreadable payload without touching the device', async () => {
-    // The failure that motivated this: a payload whose `data` arrived as a
-    // plain array blew up inside `restore` — *after* the wipe — so a copy this
-    // device could never have adopted still cost it its vault. Validation now
-    // runs first, and nothing is destroyed.
-    const h = harness(async () => [])
+    const h = harness()
     const unreadable: PendingReplicaAdoption = {
       ...adoption,
-      secret: {
+      payload: {
         helpers: [],
         secrets: [{ id: new Uint8Array([1]), name: 'Passphrase', data: undefined as never }],
       },
     }
 
-    await expect(
-      adoptReplicaSecret({ adoption: unreadable, namespace: NAMESPACE, config, deps: h.deps }),
-    ).rejects.toBeInstanceOf(ReplicaAdoptionError)
+    const err = await adopt(h, unreadable).catch((e: unknown) => e)
 
+    expect(err).toBeInstanceOf(ReplicaAdoptionError)
     expect(h.calls).toEqual([])
-    expect(h.wiped).toEqual([])
+    // The standing message would tell the user their secret was erased.
+    expect((err as ReplicaAdoptionError).failure.text).toContain('intact')
   })
 
-  it('says the vault is intact when it refused before the wipe', async () => {
-    const h = harness(async () => [])
-    const unreadable: PendingReplicaAdoption = {
-      ...adoption,
-      secret: {
-        helpers: [],
-        secrets: [{ id: new Uint8Array([1]), name: 'Passphrase', data: undefined as never }],
-      },
-    }
+  it('moves the hydrated copy from this device\'s partition to the source\'s, keeping the roster\'s helpers', async () => {
+    const h = harness()
 
-    let error: ReplicaAdoptionError | null = null
-    try {
-      await adoptReplicaSecret({ adoption: unreadable, namespace: NAMESPACE, config, deps: h.deps })
-    } catch (err) {
-      error = err as ReplicaAdoptionError
-    }
-    expect(error).toBeInstanceOf(ReplicaAdoptionError)
+    await adopt(h)
 
-    // The standing message tells the user their vault was erased. Saying that
-    // when it was not would send someone inspecting a device that is fine.
-    expect(error?.failure.text).toContain('intact')
-    expect(error?.failure.wipeDidNotTake).toBe(false)
-  })
-
-  it('hands restore real byte views, whatever shape the payload arrived in', async () => {
-    const h = harness(async () => [])
-    const plainArrays: PendingReplicaAdoption = {
-      ...adoption,
-      secret: {
-        helpers: [],
-        secrets: [{ id: [1, 2] as never, name: 'Passphrase', data: [104, 105] as never }],
-      },
-    }
-
-    await adoptReplicaSecret({
-      adoption: plainArrays,
-      namespace: NAMESPACE,
-      config,
-      deps: h.deps,
-    })
-
-    const restored = h.restoredSecrets.at(-1)
-    expect(restored?.secrets[0].data).toBeInstanceOf(Uint8Array)
-    expect(restored?.secrets[0].id).toBeInstanceOf(Uint8Array)
-  })
-
-  it('clears the FE replica bookkeeping as part of the wipe, before the instance exists', async () => {
-    const h = harness(async () => [])
-    await adoptReplicaSecret({ adoption, namespace: NAMESPACE, config, deps: h.deps })
-
-    // `derec:replica-state:<ownerId>` sits outside every `derec:<ns>:`
-    // partition, so a wipe that only calls `clearNamespace` leaves
-    // confirmations and syncs keyed by channels `restore` has just dropped.
-    const bookkeeping = h.calls.indexOf('clearReplicaBookkeeping')
-    expect(bookkeeping).toBeGreaterThanOrEqual(0)
-    expect(bookkeeping).toBeLessThan(h.calls.indexOf('buildInstance'))
-    expect(bookkeeping).toBeLessThan(h.calls.indexOf('restore'))
-  })
-
-  it('wipes the namespace before anything else touches it', async () => {
-    const h = harness(async () => [])
-    await adoptReplicaSecret({ adoption, namespace: NAMESPACE, config, deps: h.deps })
-
-    // An implementation that builds the instance first — the natural way to
-    // write this, and the one `restore`'s preconditions punish — fails here.
-    expect(h.calls[0]).toBe('clearNamespace')
-    expect(h.wiped).toEqual([NAMESPACE])
-    expect(h.wipedBeforeBuild).toBe(true)
-    expect(h.wipedBeforeRestore).toBe(true)
-  })
-
-  it('runs wipe, build, restore and the share write in order, then drains', async () => {
-    const h = harness(async () => [unpaired('901'), unpaired('902')])
-    await adoptReplicaSecret({ adoption, namespace: NAMESPACE, config, deps: h.deps })
-
-    expect(h.calls).toEqual([
-      'clearNamespace',
-      'clearReplicaBookkeeping',
-      'getReplicaId',
-      'buildInstance',
-      'restore',
-      // After `restore`, which creates the channels the shares key against,
-      // and before the drain so a verification triggered by an event has them.
-      'saveTrackingShares',
-      'onEvent:Unpaired',
-      'onEvent:Unpaired',
+    expect(h.rebinds).toEqual([
+      { namespace: NAMESPACE, from: OWN_SECRET_ID, to: '42', helperChannelIds: ['901'] },
     ])
-    expect(h.drained.map(e => (e.type === 'Unpaired' ? e.channel_id : null))).toEqual(['901', '902'])
   })
 
-  it('binds the new instance to the source’s secret id, not this device’s', async () => {
-    const h = harness(async () => [])
-    await adoptReplicaSecret({ adoption, namespace: NAMESPACE, config, deps: h.deps })
+  it('re-binds and clears the replica bookkeeping before the instance exists, and never restores', async () => {
+    const h = harness()
+
+    await adopt(h)
+
+    // SDK 1.0's `restore` writes no replica group: an adoption through it would
+    // leave this device out of the group it just joined.
+    expect(h.calls).toEqual(['rebindPartition', 'clearReplicaBookkeeping', 'getReplicaId', 'buildInstance'])
+  })
+
+  it('binds the new instance to the source\'s secret id, with this device\'s own replica id', async () => {
+    const h = harness()
+
+    const outcome = await adopt(h)
 
     expect(h.buildParams).toHaveLength(1)
-    expect(h.buildParams[0].secretId).toBe('42')
-    expect(h.buildParams[0].namespace).toBe(NAMESPACE)
-    expect(h.buildParams[0]).toMatchObject(config)
-  })
-
-  it('carries this device’s own replica id across the wipe', async () => {
-    const h = harness(async () => [])
-    const outcome = await adoptReplicaSecret({
-      adoption,
-      namespace: NAMESPACE,
-      config,
-      deps: h.deps,
-    })
-
-    // Read *after* the wipe, and unchanged by it: the identity key lives
-    // outside every `derec:<ns>:` partition, so the device stays the same peer.
-    expect(h.calls.indexOf('getReplicaId')).toBeGreaterThan(h.calls.indexOf('clearNamespace'))
-    expect(h.buildParams[0].replicaId).toBe(OWN_REPLICA_ID)
-    expect(outcome.replicaId).toBe(OWN_REPLICA_ID)
+    expect(h.buildParams[0]).toMatchObject({ ...config, secretId: '42', namespace: NAMESPACE, replicaId: OWN_REPLICA_ID })
+    expect(outcome).toMatchObject({ secretId: '42', version: 7, replicaId: OWN_REPLICA_ID })
   })
 
   it('builds the adopted instance with auto reply-to enabled, so helper responses route to this device rather than the source', async () => {
-    const h = harness(async () => [])
-    await adoptReplicaSecret({ adoption, namespace: NAMESPACE, config, deps: h.deps })
+    const h = harness()
 
-    expect(h.buildParams).toHaveLength(1)
+    await adopt(h)
+
     expect(h.buildParams[0].autoReplyTo).toBe(true)
   })
 
-  it('reports the adopted secret and version back to the caller', async () => {
-    const h = harness(async () => [unpaired('901')])
-    const outcome = await adoptReplicaSecret({
-      adoption,
-      namespace: NAMESPACE,
-      config,
-      deps: h.deps,
+  it('reports a failed re-bind as an adoption failure, and builds nothing', async () => {
+    const h = harness(() => {
+      throw new Error('storage full')
     })
 
-    expect(outcome.secretId).toBe('42')
-    expect(outcome.version).toBe(7)
-    expect(outcome.events).toEqual([unpaired('901')])
-  })
-
-  it('surfaces a CONFLICT verbatim and never retries it', async () => {
-    const h = harness(async () => {
-      throw { code: 'CONFLICT', message: 'canonical ids occupied', channel_ids: ['901'] }
-    })
-
-    await expect(
-      adoptReplicaSecret({ adoption, namespace: NAMESPACE, config, deps: h.deps }),
-    ).rejects.toBeInstanceOf(ReplicaAdoptionError)
-
-    // A retry loop — the reflex for a transient-looking failure — would restore
-    // over partially adopted state. Exactly one attempt, and exactly one wipe.
-    expect(h.restoreCalls).toHaveLength(1)
-    expect(h.wiped).toHaveLength(1)
-  })
-
-  it('attaches the parsed failure to the thrown error', async () => {
-    const h = harness(async () => {
-      throw { code: 'ALREADY_RESTORED', message: 'snapshot exists' }
-    })
-
-    const err = await adoptReplicaSecret({
-      adoption,
-      namespace: NAMESPACE,
-      config,
-      deps: h.deps,
-    }).catch((e: unknown) => e)
+    const err = await adopt(h).catch((e: unknown) => e)
 
     expect(err).toBeInstanceOf(ReplicaAdoptionError)
-    const failure = (err as ReplicaAdoptionError).failure
-    expect(failure.code).toBe('ALREADY_RESTORED')
-    expect(failure.wipeDidNotTake).toBe(true)
-    expect((err as ReplicaAdoptionError).message).toContain('snapshot exists')
-  })
-
-  it('drains nothing when restore refused', async () => {
-    const h = harness(async () => {
-      throw { code: 'CONFLICT' }
-    })
-
-    await expect(
-      adoptReplicaSecret({ adoption, namespace: NAMESPACE, config, deps: h.deps }),
-    ).rejects.toBeInstanceOf(ReplicaAdoptionError)
-
-    expect(h.drained).toEqual([])
+    expect((err as ReplicaAdoptionError).message).toContain('storage full')
+    expect(h.calls).toEqual(['rebindPartition'])
   })
 })
 
-describe('adoptedVaultState', () => {
+describe('adoptedSecretState', () => {
   const bytes = (text: string): Uint8Array => new TextEncoder().encode(text)
   const helperUri = 'https://example.test/helper-1'
 
@@ -872,7 +686,7 @@ describe('adoptedVaultState', () => {
     fromReplicaId: 'ff01',
     secretId: '42',
     version: 7,
-    secret: {
+    payload: {
       helpers: [
         {
           channel_id: '901',
@@ -900,8 +714,8 @@ describe('adoptedVaultState', () => {
   /** The same snapshot, plus the replica group the destination belongs to. */
   const withGroup: PendingReplicaAdoption = {
     ...adoption,
-    secret: {
-      ...adoption.secret,
+    payload: {
+      ...adoption.payload,
       replicas: {
         channel_id: '950',
         shared_key: bytes('group-key'),
@@ -927,7 +741,7 @@ describe('adoptedVaultState', () => {
     // Adoption wipes this device's replica bookkeeping before restoring, so the
     // snapshot is the only place the group survives. Without projecting it the
     // destination showed `Replicas 0` while the source showed the pairing live.
-    const { participants } = adoptedVaultState(withGroup, actors, 2)
+    const { participants } = adoptedSecretState(withGroup, actors, 2)
 
     const replicas = participants.filter(p => p.peerRole === 'replica_source')
     expect(replicas).toHaveLength(1)
@@ -937,24 +751,37 @@ describe('adoptedVaultState', () => {
   })
 
   it('does not count the replica group as a share holder', () => {
-    // A replica mirrors a vault; it holds no share. Counting it would put a
+    // A replica mirrors a secret; it holds no share. Counting it would put a
     // peer into the bag version that no verification round can ever answer for.
-    const { participants, secretBag } = adoptedVaultState(withGroup, actors, 2)
+    const { participants, itemBag } = adoptedSecretState(withGroup, actors, 2)
 
     const replica = participants.find(p => p.peerRole === 'replica_source')
-    expect(secretBag.currentVersion.participantIds).not.toContain(replica?.id)
-    expect(secretBag.currentVersion.helpers.map(h => h.channelId)).not.toContain('950')
+    expect(itemBag.currentVersion.participantIds).not.toContain(replica?.id)
+    expect(itemBag.currentVersion.helpers.map(h => h.channelId)).not.toContain('950')
     expect(replica?.secretShares).toEqual([])
   })
 
+  it('keeps the group\'s threshold and each helper\'s weight (review I3)', () => {
+    const weighted: PendingReplicaAdoption = {
+      ...adoption,
+      payload: { ...adoption.payload, threshold: 3, helpers: [{ ...adoption.payload.helpers[0], weight: 2 }] },
+    }
+
+    const { participants, itemBag } = adoptedSecretState(weighted, actors, 2)
+
+    expect(itemBag.threshold).toBe(3)
+    expect(itemBag.currentVersion.threshold).toBe(3)
+    expect(participants.find(p => p.channelId === '901')?.weight).toBe(2)
+  })
+
   it('leaves the roster unchanged when the snapshot carries no group', () => {
-    const { participants } = adoptedVaultState(adoption, actors, 2)
+    const { participants } = adoptedSecretState(adoption, actors, 2)
 
     expect(participants.filter(p => p.peerRole === 'replica_source')).toHaveLength(0)
   })
 
   it('re-identifies an adopted helper against the roster by transport uri', () => {
-    const { participants } = adoptedVaultState(adoption, actors, 2)
+    const { participants } = adoptedSecretState(adoption, actors, 2)
 
     // Snapshot records carry only what travelled on the wire; without this the
     // row would be an anonymous placeholder backend polling can never match.
@@ -967,7 +794,7 @@ describe('adoptedVaultState', () => {
   })
 
   it('falls back to the snapshot identity for a helper the roster does not know', () => {
-    const { participants } = adoptedVaultState(adoption, [], 2)
+    const { participants } = adoptedSecretState(adoption, [], 2)
 
     expect(participants[0].id).toBe('peer-901')
     expect(participants[0].name).toBe('Snapshot name')
@@ -984,7 +811,7 @@ describe('adoptedVaultState', () => {
       },
     ]
 
-    expect(adoptedVaultState(adoption, elsewhere, 2).participants[0].id).toBe('peer-901')
+    expect(adoptedSecretState(adoption, elsewhere, 2).participants[0].id).toBe('peer-901')
   })
 
   it('tells apart helpers that share one gRPC endpoint, never giving two rows one actor', () => {
@@ -1007,10 +834,10 @@ describe('adoptedVaultState', () => {
     })
     const twoGrpc: PendingReplicaAdoption = {
       ...adoption,
-      secret: { ...adoption.secret, helpers: [grpcHelper('901', 'Alex'), grpcHelper('902', 'Richard')] },
+      payload: { ...adoption.payload, helpers: [grpcHelper('901', 'Alex'), grpcHelper('902', 'Richard')] },
     }
 
-    const { participants } = adoptedVaultState(
+    const { participants } = adoptedSecretState(
       twoGrpc,
       [grpcActor('alex-actor', 'Alex'), grpcActor('richard-actor', 'Richard')],
       2,
@@ -1020,30 +847,30 @@ describe('adoptedVaultState', () => {
   })
 
   it('keys the adopted bag on the source’s secret id at the offered version', () => {
-    const { secretBag } = adoptedVaultState(adoption, actors, 2)
+    const { itemBag } = adoptedSecretState(adoption, actors, 2)
 
-    expect(secretBag.secretId).toBe('42')
-    expect(secretBag.currentVersion.version).toBe(7)
-    expect(secretBag.previousVersions).toEqual([])
-    expect(secretBag.threshold).toBe(2)
+    expect(itemBag.secretId).toBe('42')
+    expect(itemBag.currentVersion.version).toBe(7)
+    expect(itemBag.previousVersions).toEqual([])
+    expect(itemBag.threshold).toBe(2)
   })
 
-  it('decodes the adopted secrets to text', () => {
-    const { secretBag } = adoptedVaultState(adoption, actors, 2)
+  it('decodes the adopted items to text', () => {
+    const { itemBag } = adoptedSecretState(adoption, actors, 2)
 
-    expect(secretBag.currentVersion.secrets).toEqual([
+    expect(itemBag.currentVersion.items).toEqual([
       { id: expect.any(String), name: 'Passphrase', data: 'hunter2' },
     ])
   })
 
   it('records each adopted helper as holding the adopted version', () => {
-    const { participants, secretBag } = adoptedVaultState(adoption, actors, 2)
+    const { participants, itemBag } = adoptedSecretState(adoption, actors, 2)
 
     expect(participants[0].secretShares).toEqual([
       { version: 7, status: 'confirmed', verified: false },
     ])
-    expect(secretBag.currentVersion.participantIds).toEqual(['helper-actor-1'])
-    expect(secretBag.currentVersion.helpers).toEqual([
+    expect(itemBag.currentVersion.participantIds).toEqual(['helper-actor-1'])
+    expect(itemBag.currentVersion.helpers).toEqual([
       { id: 'helper-actor-1', name: 'Richard', channelId: '901' },
     ])
   })
@@ -1107,8 +934,8 @@ describe('replicaSyncTargets', () => {
     // The mirror is unidirectional. On a `replica_destination` row the peer is
     // the source — the library's `peer_role` is `ReplicaSource`, which
     // `ProtectSecret` does not select — so a round dispatched from here would
-    // push *this* device's vault at a peer that never asked for it, moments
-    // before adoption erases the vault it just re-split.
+    // push *this* device's secret at a peer that never asked for it, moments
+    // before adoption erases the secret it just re-split.
     expect(replicaSyncTargets([view({ direction: 'replica_destination' })])).toEqual([])
   })
 
@@ -1140,7 +967,7 @@ describe('replicaViews', () => {
   //
   // A replica is a pairing *mode*, so nothing on the roster marks one: a helper
   // paired in replica mode is an ordinary `helper` there, and another browser
-  // device mirroring this vault is an ordinary `owner`. Every row therefore
+  // device mirroring this secret is an ordinary `owner`. Every row therefore
   // comes from the channel record this device wrote when the handshake
   // completed. The roster is consulted only to enrich a row that already exists.
 
@@ -1482,7 +1309,7 @@ describe('recordReplicaChannel', () => {
   })
 
   it('is dropped by the adoption wipe, like the rest of the bookkeeping', () => {
-    // Adoption replaces the vault and the library drops every channel with it;
+    // Adoption replaces the secret and the library drops every channel with it;
     // a surviving record would keep rendering a row for a channel that is gone.
     recordReplicaChannel('chan-e', { channelId: '900', role: 'replica_destination' })
 
@@ -1617,40 +1444,31 @@ describe('markReplicaFirstSyncStarted', () => {
 })
 
 describe('replicasAwaitingFirstSync', () => {
-  // ── Only dispatch automatically to a peer known to be listening ────────────
+  // ── This device's confirmation is the decision to mirror ─────────────────
   //
-  // A destination whose channel is still `Pending` drops an incoming round in
-  // silence, and the round it drops pins the owner's single in-flight-flow slot
-  // until the protocol timeout — disabling the "Sync now" that is the documented
-  // way to recover. Worse, it is redundant: the library already publishes the
-  // mirror itself when `verify_fingerprint` moves the channel Pending→Paired.
-  //
-  // So the automatic round waits for positive evidence the peer will accept.
-  // The manual one deliberately does not — see `canRequestReplicaSync`.
+  // From SDK 0.1.0 confirming a replica destination publishes nothing; the
+  // application's `ProtectSecret` releases the vault. The peer's confirmation
+  // usually cannot be seen from here, and a destination that confirms later
+  // fetches the copy itself, so the automatic round does not wait for it.
 
-  it('does not auto-dispatch to a peer whose confirmation cannot be seen', () => {
-    // A browser replica confirms on its own screen against its own instance.
-    // This device has no way to observe it, so it must not assume.
+  it('auto-dispatches once this device confirmed, though the peer\'s confirmation cannot be seen', () => {
     expect(
       replicasAwaitingFirstSync([replicaView({ peerConfirmation: 'none' })]),
-    ).toEqual([])
+    ).toHaveLength(1)
   })
 
-  it('auto-dispatches once the peer is known to have confirmed', () => {
+  it('auto-dispatches when the peer is known to have confirmed too', () => {
     expect(
       replicasAwaitingFirstSync([replicaView({ peerConfirmation: 'protocol-verified' })]),
     ).toHaveLength(1)
   })
 
-  it('leaves the manual sync available on exactly the row it will not auto-send to', () => {
-    // The recovery path has to stay open precisely where the automatic one
-    // steps back, or a browser replica could never be mirrored at all.
+  it('leaves the manual sync available on a row it auto-sends to', () => {
     const view = replicaView({ peerConfirmation: 'none' })
 
-    expect(replicasAwaitingFirstSync([view])).toEqual([])
+    expect(replicasAwaitingFirstSync([view])).toHaveLength(1)
     expect(canRequestReplicaSync(view)).toBe(true)
   })
-
 
   it('lists a destination that has just become eligible', () => {
     expect(replicasAwaitingFirstSync([replicaView()])).toEqual([
@@ -1665,7 +1483,7 @@ describe('replicasAwaitingFirstSync', () => {
   it('never lists a destination that is only pending confirmation', () => {
     // The gate that matters: `ProtectSecret` selects `Paired` channels only, so
     // an implementation that fired on "has a channel" would ship the mirrored
-    // vault at a device whose fingerprint nobody has checked.
+    // secret at a device whose fingerprint nobody has checked.
     expect(replicasAwaitingFirstSync([replicaView({ status: 'pending' })])).toEqual([])
   })
 
@@ -1683,7 +1501,7 @@ describe('replicasAwaitingFirstSync', () => {
     // The automatic path runs on *both* devices: the destination confirms the
     // fingerprint too, and its own row reaches `paired` the same way. Without
     // the direction gate that confirmation dispatches a `ProtectSecret` round
-    // here — bumping this device's vault version and re-splitting its shares to
+    // here — bumping this device's secret version and re-splitting its shares to
     // its own helpers seconds before adoption erases all of it.
     expect(
       replicasAwaitingFirstSync([replicaView({ direction: 'replica_destination' })]),
@@ -2019,7 +1837,7 @@ describe('createReplicaFirstSyncTrigger', () => {
       expect(recorder.marked).toEqual([])
     })
 
-    it('reports an empty vault rather than claiming a copy was sent', async () => {
+    it('reports a secret with no items rather than claiming a copy was sent', async () => {
       const { trigger } = harness({ result: 'nothing-to-mirror' })
 
       await expect(trigger.syncNow()).resolves.toEqual({ kind: 'nothing-to-mirror' })
@@ -2126,7 +1944,7 @@ describe('canRequestReplicaSync', () => {
 
   it('does not offer it on a destination row', () => {
     // The mirror runs the other way here. A round dispatched from a destination
-    // row would push *this* device's vault at a peer that never asked for it.
+    // row would push *this* device's secret at a peer that never asked for it.
     expect(canRequestReplicaSync(replicaView({ direction: 'replica_destination' }))).toBe(false)
   })
 

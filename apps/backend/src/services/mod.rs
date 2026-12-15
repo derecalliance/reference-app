@@ -67,6 +67,9 @@ pub enum ServiceError {
     /// A display name another participant already holds.
     #[error("{0}")]
     NameTaken(String),
+    /// The participant is still paired with an owner, who must unpair first.
+    #[error("{0}")]
+    ParticipantPaired(String),
 }
 
 impl ServiceError {
@@ -120,6 +123,10 @@ impl ServiceError {
             }
             ActorCallError::Protocol(other) => {
                 tracing::error!(context, error = %other, "protocol call failed");
+                Self::Internal(format!("{context} failed"))
+            }
+            ActorCallError::Index(reason) => {
+                tracing::error!(context, error = %reason, "could not record in the protocol index");
                 Self::Internal(format!("{context} failed"))
             }
         }

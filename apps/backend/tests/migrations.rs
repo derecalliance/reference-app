@@ -24,13 +24,14 @@ async fn migrations_apply_to_an_empty_database() {
         "secrets",
         "user_secrets",
         "shares",
-        "sharing_rounds",
         "state_items",
         "actors",
         "actor_channels",
         "disabled_helpers",
         "participant_contacts",
         "mailbox",
+        "protocol_instances",
+        "minted_contacts",
     ] {
         let sql = format!("SELECT COUNT(*) FROM {table}");
         sqlx::query(&sql)

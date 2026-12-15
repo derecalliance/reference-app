@@ -154,7 +154,11 @@ pub async fn recover(state: &Node) -> RecoveryReport {
                     }
                 };
 
-                if let Err(e) = state.runtime.spawn_restored(&actor, &settings, &stored) {
+                if let Err(e) = state
+                    .runtime
+                    .spawn_restored(&actor, &settings, &stored)
+                    .await
+                {
                     error!(actor_id = %actor.id, error = %e, "helper could not be respawned");
                     report.failed += 1;
                     continue;
@@ -202,8 +206,9 @@ pub async fn recover(state: &Node) -> RecoveryReport {
     report
 }
 
-/// Read what `actor` had running from its stores: the replica instances it
-/// ran, and the contacts it minted that nobody has paired against yet.
+/// Read what `actor` had running from the app's own index: the replica
+/// instances it ran, and the contacts it minted that nobody has paired against
+/// yet.
 ///
 /// Contacts older than [`PIN_TTL`] are left out: the documented lifetime of a
 /// contact is the same either side of a restart.
@@ -214,23 +219,28 @@ async fn load_stored_instances(
     let own: Option<u64> = actor.secret_id.parse().ok();
 
     let replica_secret_ids = state
-        .protocol_records
-        .instance_secret_ids(&actor.id)
+        .protocol_index
+        .instances(&actor.id)
         .await?
         .into_iter()
         .filter(|secret_id| Some(*secret_id) != own)
         .collect();
 
     let ttl = i64::try_from(PIN_TTL.as_secs()).unwrap_or(i64::MAX);
-    let since = crate::utils::time::now_unix_secs().saturating_sub(ttl);
-    let unpaired_contacts = state
-        .protocol_records
-        .unpaired_contacts(&actor.id, since)
+    let now = crate::utils::time::now_unix_secs();
+    let since = now.saturating_sub(ttl);
+    let unpaired_contacts = state.protocol_index.contacts(&actor.id, since).await?;
+
+    let seen_messages = state
+        .actor_dependencies()
+        .seen_messages
+        .live(&actor.id, u64::try_from(now).unwrap_or(0))
         .await?;
 
     Ok(StoredInstances {
         replica_secret_ids,
         unpaired_contacts,
+        seen_messages,
     })
 }
 

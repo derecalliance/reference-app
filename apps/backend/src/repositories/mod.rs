@@ -19,12 +19,14 @@ pub mod advertised_addresses;
 pub mod browser_contacts;
 pub mod disabled_helpers;
 pub mod helper_channels;
+pub mod helper_faults;
 pub mod mailbox_polls;
 pub mod mailboxes;
 pub mod participant_data;
+pub mod protocol_index;
 pub mod protocol_records;
 pub mod sdk;
-pub mod sharing_rounds;
+pub mod seen_messages;
 
 /// Why a repository call failed.
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +37,10 @@ pub enum RepositoryError {
     /// A row was read but could not be turned back into what was stored.
     #[error("unreadable row: {0}")]
     Corrupt(String),
+    /// A protocol store failed (on Postgres, `derec-postgres-sqlx`), with its
+    /// whole source chain: that is where the plugin says what to do.
+    #[error("protocol store failed: {0}")]
+    Store(String),
     /// A browser mailbox is at its cap; nothing was queued and nothing already
     /// queued was touched. See [`mailboxes::MAX_QUEUED_MESSAGES`].
     #[error("mailbox is full ({queued} messages, {bytes} bytes waiting)")]
@@ -45,6 +51,11 @@ impl RepositoryError {
     /// A row that could not be decoded, for any decoding error.
     pub fn corrupt(e: impl std::fmt::Display) -> Self {
         Self::Corrupt(e.to_string())
+    }
+
+    /// A protocol store failure, with every cause under it.
+    pub fn store(e: &dyn std::error::Error) -> Self {
+        Self::Store(crate::utils::errors::chain(e))
     }
 }
 
