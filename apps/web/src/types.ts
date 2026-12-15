@@ -611,7 +611,7 @@ export interface Secret {
   pendingPairings: PendingPairing[]
   /** Number of participants to auto-pair on load (testing convenience). */
   prePairedCount?: number
-  /** Minimum paired participants required before secret protection is allowed. */
+  /** The fixed threshold new secrets fall back to when switched from a percentage to a fixed number. */
   minParticipants: number
   /** Recommended paired participants for safe secret protection. */
   recommendedParticipants: number

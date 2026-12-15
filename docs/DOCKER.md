@@ -224,7 +224,7 @@ runs with what its browser sends when it sets up helpers.
 | --- | --- | --- | --- |
 | `DEREC_PARTICIPANT_COUNT` | `defaults.participant_count` | `7` | Helpers to set up for a new secret. At least 1, at most 255. |
 | `DEREC_PRE_PAIRED_COUNT` | `defaults.pre_paired_count` | `3`, or the count if lower | Helpers paired automatically, skipping the QR exchange. A testing shortcut. At most the count. |
-| `DEREC_MIN_PARTICIPANTS` | `defaults.min_participants` | `3`, or the count if lower | Paired helpers required before a secret can be protected. At least 1, at most the count. |
+| `DEREC_MIN_PARTICIPANTS` | `defaults.min_participants` | `3`, or the count if lower | The fixed threshold new secrets fall back to when switched from a percentage to a fixed number (a new secret starts at 50% of its helpers' subshares). At least 1, at most the count. |
 | `DEREC_RECOMMENDED_PARTICIPANTS` | `defaults.recommended_participants` | `5`, kept between the minimum and the count | Paired helpers below which the UI warns. |
 | `DEREC_HELPER_TRANSPORTS_HTTP` | `defaults.helper_transports.http` | the count | Helpers that advertise HTTP only. |
 | `DEREC_HELPER_TRANSPORTS_GRPC` | `defaults.helper_transports.grpc` | `0` | Helpers that advertise gRPC only. Needs gRPC enabled. |

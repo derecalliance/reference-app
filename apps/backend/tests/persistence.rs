@@ -774,7 +774,7 @@ async fn an_open_contact_still_routes_after_a_restart_until_its_lifetime_ends() 
     // A browser starts pairing with a provisioned gRPC helper and the node
     // restarts before its first message lands. The contact was persisted but
     // its routes were not, so the reply was dropped — contradicting the
-    // documented one-hour contact lifetime.
+    // documented 30-minute contact lifetime.
     let dir = std::env::temp_dir().join(format!("derec-restart-contact-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let url = String::from(DatabaseUrl::from(

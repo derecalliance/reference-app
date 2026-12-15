@@ -261,7 +261,8 @@ pub struct Defaults {
     pub participant_count: u8,
     /// How many of those to auto-pair, skipping the QR exchange. Testing aid.
     pub pre_paired_count: u8,
-    /// Paired participants required before secret protection is allowed.
+    /// The fixed threshold new secrets fall back to when switched from a
+    /// percentage to a fixed number.
     pub min_participants: u8,
     /// Paired participants below which the UI warns.
     pub recommended_participants: u8,

@@ -172,7 +172,7 @@ outside.
 `instance_secret_ids` lists the protocol instances an actor runs: its own, plus
 one per owner it mirrors as a replica. More than one means replica mode is in
 play. The node records each instance when it creates it, and each contact a
-helper mints until it pairs or its one-hour lifetime ends (tables
+helper mints until it pairs or its 30-minute lifetime ends (tables
 `protocol_instances` and `minted_contacts`), and rebuilds both at boot, so a
 restart does not strand either; a contact keeps what is left of its lifetime.
 
