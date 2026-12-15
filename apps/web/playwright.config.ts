@@ -35,8 +35,8 @@ const BACKEND_PORT = 5100
 const BACKEND_GRPC_PORT = 50151
 const WEB_PORT = 5180
 
-/** Vite serves under `base: '/reference-app/'`, so the app is not at the root. */
-const APP_URL = `http://localhost:${WEB_PORT}/reference-app/`
+/** The dev server serves the app from the root (see `base` in vite.config.ts). */
+const APP_URL = `http://localhost:${WEB_PORT}/`
 
 export default defineConfig({
   testDir: './e2e',
@@ -111,7 +111,12 @@ export default defineConfig({
         //
         // Restart survival is proven in `tests/persistence.rs`, over a real
         // file; nothing here needs state to outlive the process.
-        DEREC_DATABASE_URL: 'sqlite::memory:',
+        //
+        // `E2E_DATABASE_URL` swaps in another engine for a whole run — an
+        // empty Postgres database runs every flow through the protocol stores
+        // a Postgres node uses (`derec-postgres-sqlx`). It must be empty: the
+        // specs assume a node that has never been set up.
+        DEREC_DATABASE_URL: process.env.E2E_DATABASE_URL ?? 'sqlite::memory:',
       },
       // Cold `cargo run` on a clean target/ is slow; a warm one is instant.
       timeout: 300_000,

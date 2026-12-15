@@ -73,7 +73,7 @@ impl DeRecChannelStore for InMemoryChannelStore {
             // Keyed by `replica_id` alone — `channel_id` is context, not key.
             ChannelQuery::Replica { replica_id, .. } => self
                 .members
-                .get(&(secret_id, replica_id.0))
+                .get(&(secret_id, replica_id.get()))
                 .cloned()
                 .map(ChannelRecord::Replica),
         };
@@ -86,7 +86,25 @@ impl DeRecChannelStore for InMemoryChannelStore {
                 self.helpers.insert((secret_id, h.channel_id.0), h);
             }
             ChannelRecord::Replica(r) => {
-                self.members.insert((secret_id, r.replica_id.0), r);
+                self.members.insert((secret_id, r.replica_id.get()), r);
+            }
+        }
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn save_many(
+        &mut self,
+        secret_id: u64,
+        records: Vec<ChannelRecord>,
+    ) -> ChannelStoreFuture<'_, ()> {
+        for record in records {
+            match record {
+                ChannelRecord::Helper(h) => {
+                    self.helpers.insert((secret_id, h.channel_id.0), h);
+                }
+                ChannelRecord::Replica(r) => {
+                    self.members.insert((secret_id, r.replica_id.get()), r);
+                }
             }
         }
         Box::pin(std::future::ready(Ok(())))
@@ -99,11 +117,30 @@ impl DeRecChannelStore for InMemoryChannelStore {
             ChannelQuery::Helper { channel_id } => {
                 self.helpers.remove(&(secret_id, channel_id.0)).is_some()
             }
-            ChannelQuery::Replica { replica_id, .. } => {
-                self.members.remove(&(secret_id, replica_id.0)).is_some()
-            }
+            ChannelQuery::Replica { replica_id, .. } => self
+                .members
+                .remove(&(secret_id, replica_id.get()))
+                .is_some(),
         };
         Box::pin(std::future::ready(Ok(removed)))
+    }
+
+    fn remove_many(
+        &mut self,
+        secret_id: u64,
+        queries: &[ChannelQuery],
+    ) -> ChannelStoreFuture<'_, ()> {
+        for query in queries {
+            match query {
+                ChannelQuery::Helper { channel_id } => {
+                    self.helpers.remove(&(secret_id, channel_id.0));
+                }
+                ChannelQuery::Replica { replica_id, .. } => {
+                    self.members.remove(&(secret_id, replica_id.get()));
+                }
+            }
+        }
+        Box::pin(std::future::ready(Ok(())))
     }
 
     /// The filter is applied while walking the map, so a narrowed listing
@@ -147,7 +184,7 @@ impl DeRecChannelStore for InMemoryChannelStore {
             .filter(|r| filter.matches(&r.replica_id, r.status, &r.role))
             .cloned()
             .collect();
-        entries.sort_by_key(|r| (r.created_at, r.replica_id.0));
+        entries.sort_by_key(|r| (r.created_at, r.replica_id.get()));
         Box::pin(std::future::ready(Ok(entries)))
     }
 
@@ -211,7 +248,7 @@ impl DeRecSecretStore for InMemorySecretStore {
         let result = self
             .data
             .get(&(secret_id, channel_id.0, kind as u8))
-            .map(clone_secret_value);
+            .cloned();
         Box::pin(std::future::ready(Ok(result)))
     }
 
@@ -227,7 +264,7 @@ impl DeRecSecretStore for InMemorySecretStore {
 
         for cid in channel_ids {
             match self.data.get(&(secret_id, cid.0, kind as u8)) {
-                Some(v) => found.push((*cid, clone_secret_value(v))),
+                Some(v) => found.push((*cid, v.clone())),
                 None => missing.push(cid.0),
             }
         }
@@ -249,12 +286,20 @@ impl DeRecSecretStore for InMemorySecretStore {
         channel_id: ChannelId,
         value: SecretValue,
     ) -> SecretStoreFuture<'_, ()> {
-        let kind = match &value {
-            SecretValue::SharedKey(_) => SecretKind::SharedKey as u8,
-            SecretValue::PairingSecret(_) => SecretKind::PairingSecret as u8,
-            SecretValue::PairingContact(_) => SecretKind::PairingContact as u8,
-        };
-        self.data.insert((secret_id, channel_id.0, kind), value);
+        self.data
+            .insert((secret_id, channel_id.0, kind_of(&value) as u8), value);
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn save_many(
+        &mut self,
+        secret_id: u64,
+        entries: Vec<(ChannelId, SecretValue)>,
+    ) -> SecretStoreFuture<'_, ()> {
+        for (channel_id, value) in entries {
+            self.data
+                .insert((secret_id, channel_id.0, kind_of(&value) as u8), value);
+        }
         Box::pin(std::future::ready(Ok(())))
     }
 
@@ -267,13 +312,26 @@ impl DeRecSecretStore for InMemorySecretStore {
         self.data.remove(&(secret_id, channel_id.0, kind as u8));
         Box::pin(std::future::ready(Ok(())))
     }
+
+    fn remove_many(
+        &mut self,
+        secret_id: u64,
+        entries: &[(ChannelId, SecretKind)],
+    ) -> SecretStoreFuture<'_, ()> {
+        for (channel_id, kind) in entries {
+            self.data.remove(&(secret_id, channel_id.0, *kind as u8));
+        }
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
-fn clone_secret_value(v: &SecretValue) -> SecretValue {
-    match v {
-        SecretValue::SharedKey(k) => SecretValue::SharedKey(*k),
-        SecretValue::PairingSecret(p) => SecretValue::PairingSecret(p.clone()),
-        SecretValue::PairingContact(c) => SecretValue::PairingContact(c.clone()),
+/// The kind a value is filed under.
+fn kind_of(value: &SecretValue) -> SecretKind {
+    match value {
+        SecretValue::SharedKey(_) => SecretKind::SharedKey,
+        SecretValue::PairingSecret(_) => SecretKind::PairingSecret,
+        SecretValue::PairingContact(_) => SecretKind::PairingContact,
+        SecretValue::KeyRing(_) => SecretKind::KeyRing,
     }
 }
 
@@ -319,14 +377,14 @@ impl DeRecShareStore for InMemoryShareStore {
         secret_id: u64,
         channel_ids: &[ChannelId],
         versions: &[u32],
-    ) -> ShareStoreFuture<'_, Vec<Share>> {
+    ) -> ShareStoreFuture<'_, Vec<(ChannelId, Share)>> {
         let cid_set: HashSet<u64> = channel_ids.iter().map(|c| c.0).collect();
         let version_filter: Option<HashSet<u32>> = if versions.is_empty() {
             None
         } else {
             Some(versions.iter().copied().collect())
         };
-        let result: Vec<Share> = self
+        let result: Vec<(ChannelId, Share)> = self
             .data
             .iter()
             .filter(|((s, c, v), _)| {
@@ -334,7 +392,7 @@ impl DeRecShareStore for InMemoryShareStore {
                     && cid_set.contains(c)
                     && version_filter.as_ref().is_none_or(|f| f.contains(v))
             })
-            .map(|(_, share)| share.clone())
+            .map(|((_, c, _), share)| (ChannelId(*c), share.clone()))
             .collect();
         Box::pin(std::future::ready(Ok(result)))
     }
@@ -375,6 +433,18 @@ impl DeRecShareStore for InMemoryShareStore {
         Box::pin(std::future::ready(Ok(())))
     }
 
+    fn save_many(
+        &mut self,
+        secret_id: u64,
+        entries: Vec<(ChannelId, Share)>,
+    ) -> ShareStoreFuture<'_, ()> {
+        for (channel_id, share) in entries {
+            self.data
+                .insert((secret_id, channel_id.0, share.version), share);
+        }
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// Drop every share stored under `(secret_id, channel_id)` — all versions.
     /// Idempotent; called by the unpair flow on teardown.
     fn remove_channel(
@@ -388,7 +458,7 @@ impl DeRecShareStore for InMemoryShareStore {
     }
 
     /// Drop the listed versions under `(secret_id, channel_id)`. Idempotent;
-    /// called by the helper side when a `keepList` excludes them.
+    /// called by the helper side for every version a `keepVersion` leaves out.
     fn remove_versions(
         &mut self,
         secret_id: u64,
@@ -401,14 +471,17 @@ impl DeRecShareStore for InMemoryShareStore {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    /// Always `None`: helpers keep every version.
-    ///
-    /// Choosing a list takes knowing which rounds committed, and this store
-    /// sees no `SharingComplete`. A guess would be worse than nothing, since
-    /// helpers delete every version a list leaves out. The SQL store, which
-    /// provisioned actors run on, records round outcomes and answers properly.
-    fn keep_list(&self, _secret_id: u64, _version: u32) -> ShareStoreFuture<'_, Option<Vec<u32>>> {
-        Box::pin(std::future::ready(Ok(None)))
+    fn remove_versions_many(
+        &mut self,
+        secret_id: u64,
+        entries: &[(ChannelId, Vec<u32>)],
+    ) -> ShareStoreFuture<'_, ()> {
+        for (channel_id, versions) in entries {
+            for version in versions {
+                self.data.remove(&(secret_id, channel_id.0, *version));
+            }
+        }
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 
@@ -460,6 +533,13 @@ impl DeRecStateStore for InMemoryStateStore {
         Box::pin(std::future::ready(Ok(())))
     }
 
+    fn save_many(&mut self, secret_id: u64, items: Vec<StateItem>) -> StateStoreFuture<'_, ()> {
+        for item in items {
+            self.data.insert((secret_id, item.key()), item);
+        }
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     fn load(&self, secret_id: u64, key: StateKey) -> StateStoreFuture<'_, Option<StateItem>> {
         let result = self.data.get(&(secret_id, key)).cloned();
         Box::pin(std::future::ready(Ok(result)))
@@ -468,6 +548,13 @@ impl DeRecStateStore for InMemoryStateStore {
     fn remove(&mut self, secret_id: u64, key: StateKey) -> StateStoreFuture<'_, bool> {
         let removed = self.data.remove(&(secret_id, key)).is_some();
         Box::pin(std::future::ready(Ok(removed)))
+    }
+
+    fn remove_many(&mut self, secret_id: u64, keys: &[StateKey]) -> StateStoreFuture<'_, ()> {
+        for key in keys {
+            self.data.remove(&(secret_id, key.clone()));
+        }
+        Box::pin(std::future::ready(Ok(())))
     }
 
     fn load_all(&self, secret_id: u64, kind: StateKind) -> StateStoreFuture<'_, Vec<StateItem>> {
@@ -488,15 +575,16 @@ impl DeRecStateStore for InMemoryStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use derec_library::protocol::types::{ChannelStatus, ReplicaRole};
+    use derec_library::protocol::types::{ChannelStatus, ReplicaRole, Transports};
     use derec_library::types::ReplicaId;
     use derec_proto::TransportProtocol;
 
-    fn endpoint(uri: &str) -> Vec<TransportProtocol> {
-        vec![TransportProtocol {
+    fn endpoint(uri: &str) -> Transports {
+        TransportProtocol {
             uri: uri.to_owned(),
             protocol: derec_proto::Protocol::Https as i32,
-        }]
+        }
+        .into()
     }
 
     fn helper(
@@ -511,18 +599,20 @@ mod tests {
             peer_role,
             status,
             created_at: 0,
+            weight: 1,
         }
     }
 
     fn member(replica_id: u64, status: ChannelStatus, role: ReplicaRole) -> ReplicaMember {
         ReplicaMember {
             channel_id: ChannelId(900),
-            replica_id: ReplicaId(replica_id),
+            replica_id: ReplicaId::new(replica_id).expect("a non-zero replica id"),
             transports: endpoint("http://localhost:5000/derec/b"),
             communication_info: Default::default(),
             role,
             status,
             created_at: replica_id,
+            handover_channel: None,
         }
     }
 
@@ -557,7 +647,7 @@ mod tests {
     }
 
     fn ids(members: &[ReplicaMember]) -> Vec<u64> {
-        members.iter().map(|m| m.replica_id.0).collect()
+        members.iter().map(|m| m.replica_id.get()).collect()
     }
 
     // The library narrows a listing with a filter and does *not* re-apply it to
@@ -583,8 +673,8 @@ mod tests {
             .replicas(
                 1,
                 ReplicaFilter {
-                    ids: vec![ReplicaId(11), ReplicaId(22)],
-                    exclude: vec![ReplicaId(11)],
+                    ids: vec![ReplicaId::new(11).unwrap(), ReplicaId::new(22).unwrap()],
+                    exclude: vec![ReplicaId::new(11).unwrap()],
                     ..Default::default()
                 },
             )
@@ -622,7 +712,7 @@ mod tests {
             .replicas(
                 1,
                 ReplicaFilter {
-                    exclude: vec![ReplicaId(22)],
+                    exclude: vec![ReplicaId::new(22).unwrap()],
                     ..Default::default()
                 },
             )

@@ -10,14 +10,19 @@ import {
   forgetHelperChannel,
   hasStorageHeadroom,
   listHelperChannels,
+  listOwnerProofVersions,
   listReplicaMembers,
   makeChannelStore,
   makeSecretStore,
   makeShareStore,
   makeStateStore,
+  rebindPartition,
+  splitJsonArray,
+  makeUserSecretStore,
   makeTransport,
   openSharingRoundVersions,
   readHelperChannelInfo,
+  storedHelperWeights,
 } from './stores'
 
 const NS = 'test-ns'
@@ -440,6 +445,42 @@ describe('state store', () => {
     expect(openSharingRoundVersions(NS, 'another-secret')).toEqual([])
   })
 
+  /**
+   * From SDK 1.0.0-alpha.5 a closed round keeps its row, with only its
+   * outcome in `threshold_met`; only a row without one is a round still open.
+   */
+  it('does not count a closed round, whatever its outcome, as open', async () => {
+    const store = makeStateStore(NS)
+    await store.save(SECRET, encode({ kind: 3, version: 3, threshold_met: true }))
+    await store.save(SECRET, encode({ kind: 3, version: 4, threshold_met: false }))
+    await store.save(SECRET, encode({ kind: 3, version: 5, targets: ['b'] }))
+
+    expect(openSharingRoundVersions(NS, SECRET)).toEqual([5])
+  })
+
+  /**
+   * The library chooses each round's `keepVersion` from the outcomes it
+   * records here, so `threshold_met` must come back exactly as written.
+   */
+  it('returns a closed round\'s threshold_met as it was saved', async () => {
+    const store = makeStateStore(NS)
+    await store.save(SECRET, encode({ kind: 3, version: 3, threshold_met: false }))
+    await store.saveMany(SECRET, encode([{ kind: 3, version: 4, threshold_met: true }, { kind: 3, version: 5 }]))
+
+    expect(decode((await store.load(SECRET, encode({ kind: 3, version: 3 })))!)).toEqual({
+      kind: 3,
+      version: 3,
+      threshold_met: false,
+    })
+    expect((await store.loadAll(SECRET, 3)).map(decode)).toEqual(
+      expect.arrayContaining([
+        { kind: 3, version: 3, threshold_met: false },
+        { kind: 3, version: 4, threshold_met: true },
+        { kind: 3, version: 5 },
+      ]),
+    )
+  })
+
   it('enumerates PendingReplicaDiscovery rows under kind 4', async () => {
     const store = makeStateStore(NS)
     await store.save(SECRET, encode({ kind: 4, version: 2 }))
@@ -631,6 +672,9 @@ describe('transport retries', () => {
     )
     await expect(transport.send([https('https://x.example')], message)).rejects.toThrow()
 
+    // SDK 0.0.11's `transport_send_failed`, and the text before it.
+    const sendFailed = "transport send failed: the message reached none of the peer's endpoints"
+    expect(explainDeliveryFailure(sendFailed, ['https://x.example'])).toMatch(/gRPC is disabled on this node/)
     expect(explainDeliveryFailure('transport.send promise rejected', ['https://x.example'])).toMatch(
       /gRPC is disabled on this node/,
     )
@@ -660,8 +704,9 @@ describe('transport retries', () => {
 describe('helper channel housekeeping', () => {
   beforeEach(() => localStorage.clear())
 
-  function seed(channelId: string, status: string, peerRole = 'Helper') {
-    const record = `{"Helper":{"channel_id":${channelId},"transports":[],"peer_role":"${peerRole}","status":"${status}","created_at":1700000000}}`
+  function seed(channelId: string, status: string, peerRole = 'Helper', weight?: number) {
+    const weightField = weight === undefined ? '' : `,"weight":${weight}`
+    const record = `{"Helper":{"channel_id":${channelId},"transports":[],"peer_role":"${peerRole}","status":"${status}","created_at":1700000000${weightField}}}`
     localStorage.setItem(
       `derec:${NS}:${SECRET}:channel:helper:${channelId}`,
       btoa(record).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
@@ -675,9 +720,46 @@ describe('helper channel housekeeping', () => {
     seed('7', 'Pending', 'Owner')
 
     expect(listHelperChannels(NS, SECRET)).toEqual([
-      { channelId: '18446744073709551615', status: 'Paired', peerRole: 'Helper', createdAtSecs: 1700000000 },
-      { channelId: '7', status: 'Pending', peerRole: 'Owner', createdAtSecs: 1700000000 },
+      { channelId: '18446744073709551615', status: 'Paired', peerRole: 'Helper', createdAtSecs: 1700000000, weight: 1 },
+      { channelId: '7', status: 'Pending', peerRole: 'Owner', createdAtSecs: 1700000000, weight: 1 },
     ])
+  })
+
+  it('reads a helper weight as the library does: absent or 0 is 1', () => {
+    seed('1', 'Paired', 'Helper', 3)
+    seed('2', 'Paired', 'Helper', 0)
+    seed('3', 'Paired', 'Helper')
+
+    expect(listHelperChannels(NS, SECRET).map(c => c.weight)).toEqual([3, 1, 1])
+  })
+
+  it('keeps stored weights only for paired helpers this secret is protected with', () => {
+    seed('1', 'Paired', 'Helper', 2)
+    seed('2', 'Pending', 'Helper', 2)
+    seed('3', 'Paired', 'Owner', 2)
+
+    expect(storedHelperWeights(NS, SECRET)).toEqual(new Map([['1', 2]]))
+  })
+
+  it('lists the verification copies per version, on this owner\'s helper channels only', async () => {
+    seed('7', 'Paired')
+    seed('8', 'Paired')
+    seed('9', 'Paired', 'Owner')
+    const shares = makeShareStore(NS)
+    for (const channel of ['7', '8']) {
+      await shares.save(SECRET, channel, { secretId: SECRET, version: 1, bytes: new Uint8Array(30) })
+      await shares.save(SECRET, channel, { secretId: SECRET, version: 2, bytes: new Uint8Array(30) })
+    }
+    // A share this secret's actor holds *for* another owner: never a candidate.
+    await shares.save(SECRET, '9', { secretId: '77', version: 1, bytes: new Uint8Array(30) })
+
+    const usage = listOwnerProofVersions(NS, SECRET)
+
+    expect(usage.map(u => [u.version, u.copies])).toEqual([
+      [2, 2],
+      [1, 2],
+    ])
+    expect(usage[0].bytes).toBeGreaterThanOrEqual(60)
   })
 
   it('forgets one channel and everything filed under it, and nothing else', async () => {
@@ -696,6 +778,56 @@ describe('helper channel housekeeping', () => {
     expect(await shares.load(SECRET, '7', [])).toEqual([])
     expect(await shares.load(SECRET, '8', [])).toHaveLength(1)
     expect(await makeChannelStore(NS).linkedChannels(SECRET, '8')).toEqual(['8'])
+  })
+})
+
+describe('share and user-secret stores keep what the SDK records (SDK 0.0.9)', () => {
+  afterEach(() => localStorage.clear())
+
+  it('round-trips a share\'s subshare count and threshold', async () => {
+    const shares = makeShareStore(NS)
+    await shares.save(SECRET, '7', { secretId: SECRET, version: 3, bytes: new Uint8Array([1]), subshares: 2, threshold: 3 })
+
+    const [loaded] = await shares.load(SECRET, '7', [3])
+
+    expect(loaded.subshares).toBe(2)
+    expect(loaded.threshold).toBe(3)
+  })
+
+  it('reads a share stored without them as having none, never 0', async () => {
+    const shares = makeShareStore(NS)
+    await shares.save(SECRET, '7', { secretId: SECRET, version: 1, bytes: new Uint8Array([1]) })
+
+    const [loaded] = await shares.load(SECRET, '7', [1])
+
+    expect(loaded.subshares).toBeUndefined()
+    expect(loaded.threshold).toBeUndefined()
+  })
+
+  it('forgets the counts with the share', async () => {
+    const shares = makeShareStore(NS)
+    await shares.save(SECRET, '7', { secretId: SECRET, version: 1, bytes: new Uint8Array([1]), subshares: 2, threshold: 3 })
+    await shares.removeVersions(SECRET, '7', [1])
+    await shares.save(SECRET, '7', { secretId: SECRET, version: 1, bytes: new Uint8Array([1]) })
+
+    const [loaded] = await shares.load(SECRET, '7', [1])
+
+    expect(loaded.subshares).toBeUndefined()
+  })
+
+  it('round-trips the snapshot\'s author and threshold', async () => {
+    const secrets = makeUserSecretStore(NS)
+    await secrets.saveLatest(SECRET, {
+      version: 4,
+      secrets: [],
+      author_replica_id: '18446744073709551615',
+      threshold: 3,
+    })
+
+    const loaded = await secrets.loadLatest(SECRET)
+
+    expect(loaded?.author_replica_id).toBe('18446744073709551615')
+    expect(loaded?.threshold).toBe(3)
   })
 })
 
@@ -755,14 +887,6 @@ describe('share store: retention (SDK 0.0.7)', () => {
 
     expect(await shares.load('43', '7', [])).toHaveLength(1)
   })
-
-  it('answers keepList from the injected policy, and with no list when there is none', async () => {
-    const policy = vi.fn(() => [3, 2])
-    expect(await makeShareStore(NS, { keepList: policy }).keepList(SECRET, 4)).toEqual([3, 2])
-    expect(policy).toHaveBeenCalledWith(SECRET, 4)
-
-    expect(await makeShareStore(NS).keepList(SECRET, 4)).toBeNull()
-  })
 })
 
 describe('storage quota', () => {
@@ -785,5 +909,139 @@ describe('storage quota', () => {
   it('reports headroom when there is room', () => {
     expect(hasStorageHeadroom(1000)).toBe(true)
     expect(localStorage.getItem('derec:storage-headroom-probe')).toBeNull()
+  })
+})
+
+describe('batch store calls (SDK 1.0)', () => {
+  beforeEach(() => localStorage.clear())
+
+  it('saves and removes several channel records in one call', async () => {
+    const store = makeChannelStore(NS)
+    await store.saveMany(SECRET, [
+      ['11', '0', helperRecord('11')],
+      ['12', '0', helperRecord('12')],
+      ['700', '55', replicaRecord('700', '55')],
+    ])
+
+    expect(await store.load(SECRET, '12', '0')).not.toBeNull()
+    expect(await store.load(SECRET, '700', '55')).not.toBeNull()
+
+    await store.removeMany(SECRET, [['11', '0'], ['700', '55'], ['999', '0']])
+
+    expect(await store.load(SECRET, '11', '0')).toBeNull()
+    expect(await store.load(SECRET, '700', '55')).toBeNull()
+    expect(await store.load(SECRET, '12', '0')).not.toBeNull()
+  })
+
+  it('saves and removes secrets of every kind, the key ring included, in one call', async () => {
+    const store = makeSecretStore(NS)
+    const ring = new Uint8Array(70).fill(3)
+    await store.saveMany(SECRET, [
+      ['11', 0, new Uint8Array(32).fill(1)],
+      ['11', 3, ring],
+    ])
+
+    expect(await store.load(SECRET, '11', 3)).toEqual(ring)
+    expect(await store.loadMany(SECRET, ['11', '12'], 0)).toEqual([new Uint8Array(32).fill(1), null])
+
+    await store.removeMany(SECRET, [['11', 3], ['12', 0]])
+
+    expect(await store.load(SECRET, '11', 3)).toBeNull()
+    expect(await store.load(SECRET, '11', 0)).not.toBeNull()
+  })
+
+  it('returns each share with its channel, and drops versions across channels in one call', async () => {
+    const store = makeShareStore(NS)
+    const share = (version: number) => ({ secretId: SECRET, version, bytes: new Uint8Array([version]) })
+    await store.saveMany(SECRET, [
+      ['11', share(1)],
+      ['11', share(2)],
+      ['12', share(2)],
+    ])
+
+    expect(await store.loadMany(SECRET, ['11', '12'], [2])).toEqual([
+      ['11', share(2)],
+      ['12', share(2)],
+    ])
+
+    await store.removeVersionsMany(SECRET, [['11', [1, 2]], ['12', []]])
+
+    expect(await store.load(SECRET, '11', [])).toEqual([])
+    expect(await store.loadAll(SECRET, ['11', '12'])).toEqual([share(2)])
+  })
+
+  it('saves and removes state rows from a JSON array in one call', async () => {
+    const store = makeStateStore(NS)
+    await store.saveMany(SECRET, encode([{ kind: 0, channel_id: '11' }, { kind: 2, channel_id: '12' }]))
+
+    expect(await store.load(SECRET, encode({ kind: 2, channel_id: '12' }))).not.toBeNull()
+
+    await store.removeMany(SECRET, encode([{ kind: 0, channel_id: '11' }, { kind: 0, channel_id: '99' }]))
+
+    expect(await store.load(SECRET, encode({ kind: 0, channel_id: '11' }))).toBeNull()
+    expect(await store.load(SECRET, encode({ kind: 2, channel_id: '12' }))).not.toBeNull()
+  })
+})
+
+describe('splitJsonArray', () => {
+  const texts = (json: string) => splitJsonArray(new TextEncoder().encode(json)).map(b => new TextDecoder().decode(b))
+
+  it('slices each element out as written, so u64 numbers keep every digit', () => {
+    expect(texts('[{"nonce":18446744073709551615},{"a":[1,2]}]')).toEqual([
+      '{"nonce":18446744073709551615}',
+      '{"a":[1,2]}',
+    ])
+  })
+
+  it('is not fooled by brackets, commas or escaped quotes inside strings', () => {
+    expect(texts('[ {"m":"a,]}\\"x"} , "s,t" ,7 ]')).toEqual(['{"m":"a,]}\\"x"}', '"s,t"', '7'])
+  })
+
+  it('reads an empty array as no elements', () => {
+    expect(texts('[]')).toEqual([])
+    expect(texts(' [ ] ')).toEqual([])
+  })
+})
+
+describe('rebindPartition', () => {
+  beforeEach(() => localStorage.clear())
+
+  it('moves the hydrated rows to the adopted secret and erases this device\'s own helpers and state', async () => {
+    const channels = makeChannelStore(NS)
+    const secrets = makeSecretStore(NS)
+    const shares = makeShareStore(NS)
+    const state = makeStateStore(NS)
+    // `SECRET` is this device's own id; the roster names helper 11 and the group's member 55.
+    await channels.save(SECRET, '11', '0', helperRecord('11'))
+    await channels.save(SECRET, '12', '0', helperRecord('12'))
+    await channels.save(SECRET, '700', '55', replicaRecord('700', '55'))
+    await secrets.save(SECRET, '11', 3, new Uint8Array([3]))
+    await secrets.save(SECRET, '12', 0, new Uint8Array([4]))
+    await secrets.save(SECRET, '700', 0, new Uint8Array([5]))
+    await shares.save(SECRET, '11', { secretId: SECRET, version: 4, bytes: new Uint8Array([6]) })
+    await state.save(SECRET, encode({ kind: 0, channel_id: '12' }))
+
+    rebindPartition(NS, SECRET, '77', { helperChannelIds: ['11'] })
+
+    expect(await channels.load('77', '11', '0')).not.toBeNull()
+    expect(await channels.load('77', '700', '55')).not.toBeNull()
+    expect(await channels.load('77', '12', '0')).toBeNull()
+    expect(await secrets.load('77', '11', 3)).toEqual(new Uint8Array([3]))
+    expect(await secrets.load('77', '700', 0)).toEqual(new Uint8Array([5]))
+    expect(await secrets.load('77', '12', 0)).toBeNull()
+    // A tracking share names the partition's secret, which follows it.
+    expect(await shares.load('77', '11', [4])).toEqual([{ secretId: '77', version: 4, bytes: new Uint8Array([6]) }])
+    expect(await state.load('77', encode({ kind: 0, channel_id: '12' }))).toBeNull()
+    // Nothing is left under the old id.
+    expect(Object.keys(localStorage).filter(k => k.startsWith(`derec:${NS}:${SECRET}:`))).toEqual([])
+  })
+
+  it('does nothing when the adopted secret is this device\'s own', async () => {
+    const channels = makeChannelStore(NS)
+    await channels.save(SECRET, '12', '0', helperRecord('12'))
+
+    rebindPartition(NS, SECRET, SECRET, { helperChannelIds: [] })
+
+    expect(await channels.load(SECRET, '12', '0')).not.toBeNull()
   })
 })

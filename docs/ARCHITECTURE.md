@@ -107,7 +107,7 @@ tabs at, and every actor anyone creates is visible to everyone.
 
 An actor has a role:
 
-- **Owner** — registered by a browser vault through `POST /api/v1/owners`. Its
+- **Owner** — registered for each secret set up in a browser, through `POST /api/v1/owners`. Its
   protocol instance lives in the page, with keys the server never sees; the
   server only gives it an address and a mailbox.
 - **Helper** — provisioned on the server through `POST /api/v1/helpers` or
@@ -136,10 +136,20 @@ them; every owner pairs with the same fixtures.
 - A helper can be paired in the ordinary helper role or, via
   `replica_for_owner_secret`, in **replica mode**. Replica is a pairing mode
   any helper can serve, not a distinct kind of actor; a helper mirroring an
-  owner runs an extra protocol instance bound to that owner's secret.
+  owner runs an extra protocol instance bound to that owner's secret. While a
+  member that joined is handed the group over, it keeps taking the pairing
+  channel it joined on until the source reaches it on the group channel
+  (SDK 0.1.0), so that channel stays routed to it too.
+- Every provisioned actor advertises that it **follows key rotation**
+  (`KeyRotation::Preferred`, SDK 1.0). A helper never starts a rotation, so
+  this only lets an owner that turned rotation on move its channel forward.
 - A helper can be toggled offline (`POST /api/v1/helpers/{id}/toggle-status`) to
   simulate an unreachable peer: it discards what it receives rather than
   queueing it.
+- A helper can simulate other failures (`PUT /api/v1/helpers/{id}/fault`): lost
+  or corrupted shares, or refusing to store or to verify. The share store
+  applies them through the SDK's store contract, so the library's own answers
+  carry them to the owner.
 
 ### Configuration belongs to the front end
 
@@ -152,32 +162,35 @@ own. The exceptions are the node's own process settings (`[server]`) and its
 transport switches (`grpc_enabled`, `grpc_port`, `grpc_relay_enabled`), which
 the backend enforces.
 
-## The browser: vaults
+## The browser: secrets
 
-A **vault** is one owner identity: an owner actor on the server plus the keys,
-channels, secret bag and shares that the page holds for it. The browser app is
-multi-vault:
+A **secret** is one owner identity: an owner actor on the server plus the keys,
+channels, item bag and shares that the page holds for it. The browser app is
+multi-secret:
 
-- A browser can hold many vaults, and one tab runs every vault it holds at
-  once — a vault that is not on screen keeps polling and answering its
+- A browser can hold many secrets, and one tab runs every secret it holds at
+  once — a secret that is not on screen keeps polling and answering its
   counterparties.
-- **One tab per vault** is enforced with the Web Locks API: an exclusive lock
-  per vault id, released automatically when the tab closes or crashes. Two tabs
-  driving one vault would split its mailbox, so a vault held elsewhere is shown
-  as "open in another tab" with a Claim action rather than started twice.
-- Screens are hash routes (`#/`, `#/new`, `#/new/claim`, `#/vault/{id}`), so
-  the static build needs no server-side rewrite. The URL carries the vault id
-  (the owner actor's UUID), never the protocol `secret_id`.
+- **One tab per secret** is enforced with the Web Locks API: an exclusive lock
+  per local secret id, released automatically when the tab closes or crashes.
+  Two tabs driving one secret would split its mailbox, so a secret held
+  elsewhere is shown as "open in another tab" with a Claim action rather than
+  started twice.
+- Screens are hash routes (`#/`, `#/new`, `#/new/claim`, `#/secret/{id}`), so
+  the static build needs no server-side rewrite; older `#/vault/{id}` links
+  still open. The URL carries the local secret id (the owner actor's UUID),
+  never the protocol `secret_id`.
 
-A vault can also act as a **helper for another vault** — another tab's,
+A secret can also act as a **helper for another secret** — another tab's,
 another browser's or another device's — holding shares in the page (the
 "local" helper mode, as opposed to the backend-hosted one).
 
 ### Browser persistence
 
-The browser persists to **`localStorage`**, not IndexedDB. Each vault's state
-and its SDK stores are namespaced under `derec:vault:{vaultId}:…`, so removing
-one vault erases exactly its keys and "Reset browser data" erases them all.
+The browser persists to **`localStorage`**, not IndexedDB. Each secret's state
+and its SDK stores are namespaced under `derec:secret:{localSecretId}:…` (data
+written by older builds under `derec:vault:…` is migrated at startup), so
+removing one secret erases exactly its keys and "Reset browser data" erases them all.
 Protocol instances are rebuilt from those stores on load.
 
 ## Transport
@@ -222,10 +235,46 @@ what it *can dial*.
 
 ## Backend persistence
 
-The backend persists the registry, channels, shares and secrets to SQL through
-one `sqlx` `AnyPool`: SQLite by default (compiled in, no service needed),
-Postgres when `database_url` names one. Migrations are embedded in the binary
-and applied at boot.
+The backend persists the registry, mailboxes and its own bookkeeping to SQL
+through one `sqlx` `AnyPool`: SQLite by default (compiled in, no service
+needed), Postgres when `database_url` names one. Its migrations are embedded in
+the binary and applied at boot.
+
+Where the protocol instances keep their state depends on the engine:
+
+- **SQLite:** the app's own implementations of the SDK's five store traits,
+  over the same pool (`repositories/sdk/`), including SDK 1.0's batch calls
+  (`save_many`, `remove_many`, `remove_versions_many`), each run in one
+  transaction, and its fourth secret kind, the channel `KeyRing` (migration
+  `0008`). Every row carries `actor_id` beside `secret_id`.
+- **Postgres:** the SDK's `derec-postgres-sqlx` plugin
+  (`repositories/sdk/postgres.rs`). The plugin keys rows by `secret_id` alone,
+  and two helpers mirroring one owner run instances with the same `secret_id`,
+  so each backend-run actor gets its own schema, `derec_<actor id without
+  hyphens>`, over one shared pool. A schema is created and migrated (the
+  plugin's `run_migrations`) when its actor first starts, and every existing
+  helper's schema is migrated at boot before any instance is built; a failure
+  stops the boot. Erasing a participant drops its schema. The share store is
+  wrapped (`AppRulesShareStore`) so the app's simulated helper faults still
+  apply. The app's own store tables stay in the database unused, and state in
+  them is not carried over.
+
+Which earlier version helpers keep (`keepVersion`) is the library's choice
+from SDK 1.0.0-alpha.5, made from the round outcomes it keeps in the state
+store; no store answers it, on the node or in the browser.
+
+The app never reads store tables, its own or the plugin's, to answer its own
+questions. `repositories/protocol_index.rs` is the app's record of what each
+helper runs, written when the app learns it: every protocol instance (the own
+one when the actor starts, a replica instance when it is created) and every
+contact it mints, with when, until the contact pairs or its lifetime ends
+(`protocol_instances`, `minted_contacts`; the same tables on both engines).
+Boot recovery rebuilds replica instances and contact routes from it.
+`repositories/protocol_records.rs` answers the per-actor questions (roster
+shared keys, held channels) through the SDK store traits, for each instance
+the index lists. The index was not backfilled when it was added (migration
+`0010`): a node upgraded with replica instances or unpaired contacts does not
+restore those at its next restart.
 
 On boot the node **recovers**: every hosted helper becomes a running actor
 again, with the identity, `replica_id` and settings it had; every browser

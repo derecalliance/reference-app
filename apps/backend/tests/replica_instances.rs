@@ -34,9 +34,10 @@ fn config(secret_id: u64, pool: sqlx::AnyPool, actor_id: uuid::Uuid) -> Protocol
         threshold: 2,
         replica_id: Some(0xAB),
         http_client: reqwest::Client::new(),
-        pool,
+        stores: derec_backend::infrastructure::actors::protocol::ProtocolStores::Sql(pool),
         actor_id,
         local_delivery: None,
+        replay_guard: Default::default(),
     }
 }
 

@@ -3,8 +3,10 @@
 
 import { test, expect } from './fixtures'
 import {
+  actorIdFor,
   addAndPairReplica,
   discoverAll,
+  expectOwnerDashboard,
   linkToPreviousOwner,
   newOwnerContext,
   openTab,
@@ -16,6 +18,7 @@ import {
   replicaChannelCount,
   replicaChannelRow,
   restoreRecoveredBag,
+  setOffline,
   setUpOwner,
   tabCount,
   uniqueReplicaName,
@@ -92,7 +95,7 @@ test.describe('recovery', () => {
     await expect(dialog).toBeVisible()
     await dialog.getByRole('button', { name: 'Recover from bag' }).click()
 
-    // Back on a working vault: the restored bag is this device's own.
+    // Back on a working secret: the restored bag is this device's own.
     //
     // The tab is re-opened on every poll rather than once up front. `restore`
     // rebuilds this device's state and lands it on a tab of its own choosing,
@@ -102,7 +105,7 @@ test.describe('recovery', () => {
     await expect
       .poll(
         async () => {
-          await openTab(page, 'Secrets')
+          await openTab(page, 'Items')
           return page.locator('.tab-panel').innerText()
         },
         { timeout: 120_000 },
@@ -117,7 +120,7 @@ test.describe('recovery', () => {
     await openTab(page, 'Channels')
     expect(await tabCount(page, 'Channels')).toBe(2)
     await protectSecret(page, 'After restore', 'still-reachable')
-    await openTab(page, 'Secrets')
+    await openTab(page, 'Items')
     await expect(page.locator('.tab-panel')).toContainText('After restore')
     await expect(page.locator('.tab-panel')).toContainText('Passphrase')
     expect(pageErrors).toEqual([])
@@ -144,19 +147,17 @@ test.describe('recovery', () => {
   })
 })
 
-test.describe('restoring a vault that has a replica', () => {
+test.describe('restoring a secret that has a replica', () => {
   /**
-   * On a new device: the device-loss path the replica exists for. The old device protected a
-   * bag mirrored to a hosted replica; a new one pairs the same helpers, has
-   * each link the new channel to the old owner, recovers, and restores.
-   *
-   * Restoring used to keep the new device's own replica id, which the
-   * recovered group does not name, so every publish after it failed with
-   * "replica group has members but this device holds no row of its own" —
-   * and the Replicas tab read "No replicas yet" while the replica was still a
-   * member.
+   * SDK 1.0's `restore` never rebuilds the recovered replica group and adopts
+   * no replica identity: the restored secret publishes as a lone owner, and
+   * devices still in reach pair with it again. Each member is reported as left
+   * out of the restore.
    */
-  test('restoring on the same device keeps its replica listed, and mirroring', async ({ page, pageErrors }) => {
+  test('restoring on the same device leaves the replica group behind, and still publishes', async ({
+    page,
+    pageErrors,
+  }) => {
     test.setTimeout(360_000)
     const replica = uniqueReplicaName('Replica')
 
@@ -173,20 +174,17 @@ test.describe('restoring a vault that has a replica', () => {
     await recoverOfferedSecret(page)
     await restoreRecoveredBag(page, 'Passphrase')
 
-    // It used to drop to "No replicas yet" here, while the replica stayed a
-    // member and kept acknowledging every round.
     await openTab(page, 'Replicas')
-    await expect(replicaChannelRow(page, replica)).toBeVisible({ timeout: 30_000 })
-    expect(await tabCount(page, 'Replicas')).toBe(1)
+    await expect(replicaChannelRow(page, replica)).toHaveCount(0, { timeout: 30_000 })
+    expect(await replicaChannelCount(page)).toBe(0)
 
-    await protectSecret(page, 'After restore', 'still-mirrored')
-    await openTab(page, 'Replicas')
-    expect(await tabCount(page, 'Replicas')).toBe(1)
-    await expect(page.getByText(/Mirrored v\d+, acknowledged/)).toHaveCount(1, { timeout: 90_000 })
+    await protectSecret(page, 'After restore', 'lone-owner')
+    await openTab(page, 'Items')
+    await expect(page.locator('.tab-panel')).toContainText('After restore')
     expect(pageErrors).toEqual([])
   })
 
-  test('the restored vault publishes, and still lists its replica', async ({ page, browser, pageErrors }) => {
+  test('on a new device the restored secret publishes as a lone owner', async ({ page, browser, pageErrors }) => {
     test.setTimeout(480_000)
 
     // Unique names: helpers are shared by every spec in the run, and the link
@@ -225,21 +223,13 @@ test.describe('restoring a vault that has a replica', () => {
       await recoverOfferedSecret(newDevice)
       await restoreRecoveredBag(newDevice, 'Passphrase')
 
-      // Listed as this device's own replica channel — not merely as a member
-      // of a group this device is outside of, which is all it used to be.
+      // The group is not rebuilt.
       await openTab(newDevice, 'Replicas')
-      await expect(replicaChannelRow(newDevice, replica)).toBeVisible({ timeout: 30_000 })
-      expect(await replicaChannelCount(newDevice)).toBe(1)
+      expect(await replicaChannelCount(newDevice)).toBe(0)
 
-      // The publish that used to fail on the invariant.
-      await protectSecret(newDevice, 'After restore', 'still-mirrored')
-      await openTab(newDevice, 'Secrets')
+      await protectSecret(newDevice, 'After restore', 'lone-owner')
+      await openTab(newDevice, 'Items')
       await expect(newDevice.locator('.tab-panel')).toContainText('After restore')
-
-      await openTab(newDevice, 'Replicas')
-      expect(await tabCount(newDevice, 'Replicas')).toBe(1)
-      await expect(replicaChannelRow(newDevice, replica)).toBeVisible()
-      await expect(newDevice.getByText(/Mirrored v\d+, acknowledged/)).toHaveCount(1, { timeout: 90_000 })
     } finally {
       await fresh.context.close()
     }
@@ -268,6 +258,74 @@ test.describe('unpairing', () => {
     expect(pageErrors).toEqual([])
   })
 
+  test('the Activity tab says whether the helper acknowledged the unpair or never answered', async ({ page, pageErrors }) => {
+    // The second unpair waits out the library's 60 s acknowledgement window.
+    test.setTimeout(300_000)
+    await setUpOwner(page, { name: 'Alice', participants: 3, prePaired: 0, minParticipants: 2 })
+    await pairParticipant(page, { index: 0, mode: 'Inline keys' })
+    await pairParticipant(page, { index: 1, mode: 'Inline keys' })
+    // The app's default is not to wait; the setting applies when the secret next starts.
+    await openTab(page, 'Settings')
+    const settings = page.locator('form[aria-label="Secret settings"]')
+    await settings.locator('#ss-unpair-ack').selectOption('required')
+    await settings.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(settings.getByText('Reload the page to apply it now.', { exact: false })).toBeVisible()
+    await page.reload()
+    await expectOwnerDashboard(page)
+    const notifications = page.getByRole('button', { name: /^Notifications/ })
+    // One of this secret's own helpers: the pool is shared, so a row by position
+    // can be a helper some earlier test left behind, paired with nobody here.
+    const pairedName = async () =>
+      (await page.locator('.side-participant-item', { hasText: 'Paired' }).first().locator('.side-participant-name').innerText()).trim()
+
+    // Acknowledged: one row, raised on the bell, which opens it.
+    // The confirmation stays open, waiting, until the unpair settles.
+    const unpairDialog = page.locator('.modal-overlay[aria-labelledby="outgoing-unpair-confirm-title"]')
+    const confirmed = await unpairParticipant(page, await participantIndex(page, await pairedName()), { ackRequired: true })
+    await expect(unpairDialog).toBeHidden({ timeout: 90_000 })
+    await openTab(page, 'Activity')
+    await expect(page.locator('.tab-panel')).toContainText(`${confirmed} confirmed the unpair`, { timeout: 90_000 })
+    await notifications.click()
+    await page.getByRole('menuitem', { name: new RegExp(`${confirmed} confirmed the unpair`) }).click()
+    await expect(page.locator('.activity-row--focused')).toContainText(`${confirmed} confirmed the unpair`)
+
+    // Never answered: the node drops everything to the helper, so the window
+    // runs out and the channel goes on this side anyway.
+    await expect.poll(() => tabCount(page, 'Channels'), { timeout: 90_000 }).toBe(1)
+    const silent = await pairedName()
+    const silentId = await actorIdFor(page, silent)
+    await setOffline(page, silentId, true)
+    try {
+      await unpairParticipant(page, await participantIndex(page, silent), { ackRequired: true })
+      await expect(unpairDialog).toBeHidden({ timeout: 150_000 })
+      await openTab(page, 'Activity')
+      await expect(page.locator('.tab-panel')).toContainText(`Unpaired ${silent}, who never acknowledged`)
+      await expect(page.getByRole('button', { name: /^Notifications — \d+ unread, 1 critical$/ })).toBeVisible()
+    } finally {
+      await setOffline(page, silentId, false)
+    }
+
+    expect(pageErrors).toEqual([])
+  })
+
+  test('unpairing one of three helpers publishes a new version to the other two', async ({ page, pageErrors }) => {
+    await setUpOwner(page, { name: 'Alice', participants: 3, prePaired: 0, minParticipants: 2 })
+    for (const index of [0, 1, 2]) await pairParticipant(page, { index, mode: 'Inline keys' })
+    await protectSecret(page, 'Passphrase', 'hunter2')
+    await openTab(page, 'Items')
+    await expect(page.getByText('2 subshares needed to recover v1')).toBeVisible()
+
+    await unpairParticipant(page, 0)
+
+    // SDK 0.0.10 leaves this publish to the app: the two that remain get v2,
+    // which the removed helper holds no share of.
+    await expect.poll(() => tabCount(page, 'Channels'), { timeout: 90_000 }).toBe(2)
+    await openTab(page, 'Items')
+    await expect(page.getByText('2 subshares needed to recover v2')).toBeVisible({ timeout: 90_000 })
+
+    expect(pageErrors).toEqual([])
+  })
+
   test('the secret survives losing one helper of two', async ({ page }) => {
     await setUpOwner(page, { name: 'Alice', participants: 3, prePaired: 0, minParticipants: 2 })
     await pairParticipant(page, { index: 0, mode: 'Inline keys' })
@@ -279,7 +337,7 @@ test.describe('unpairing', () => {
 
     // Unpairing drops the shares held under that channel, but the owner's own
     // bag is not one of them.
-    await openTab(page, 'Secrets')
+    await openTab(page, 'Items')
     await expect(page.locator('.tab-panel')).toContainText('Passphrase')
   })
 })

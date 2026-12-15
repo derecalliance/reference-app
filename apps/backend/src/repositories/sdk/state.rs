@@ -4,8 +4,8 @@
 //! `DeRecStateStore` over SQL.
 //!
 //! `StateItem` has no serde of its own, so it round-trips through the SDK's
-//! `StateItemRecord` — the same route the library's own WASM store adapter
-//! takes (`interop/wasm/protocol/stores.rs:1020`), which is what makes this the
+//! `StateItemRecord` — the same route the SDK's own WASM store adapter takes
+//! (in the library's `derec-interop` crate), which is what makes this the
 //! endorsed path rather than a workaround. The key is the serialised
 //! `StateKeyRecord`; `kind` is denormalised beside it so `load_all` can filter
 //! without deserialising every row.
@@ -66,44 +66,55 @@ impl SqlStateStore {
 
 impl DeRecStateStore for SqlStateStore {
     fn save(&mut self, secret_id: u64, item: StateItem) -> StateStoreFuture<'_, ()> {
+        self.save_many(secret_id, vec![item])
+    }
+
+    fn save_many(&mut self, secret_id: u64, items: Vec<StateItem>) -> StateStoreFuture<'_, ()> {
         let pool = self.pool.clone();
         let secret = id_to_text(secret_id);
         let actor = self.actor_id.clone();
 
         Box::pin(async move {
-            // The key comes from the item, never from an argument.
-            let key = item.key();
-            let key_col = key_text(&key)?;
-            let kind_col = kind_text(key.kind());
-            let payload = serde_json::to_string(&StateItemRecord::from(&item)).map_err(backend)?;
+            if items.is_empty() {
+                return Ok(());
+            }
 
             let mut tx = crate::repositories::begin_write(&pool)
                 .await
                 .map_err(backend)?;
 
-            sqlx::query(
-                "DELETE FROM state_items \
-                 WHERE secret_id = $1 AND state_key = $2 AND actor_id = $3",
-            )
-            .bind(&secret)
-            .bind(&key_col)
-            .bind(&actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+            for item in &items {
+                // The key comes from the item, never from an argument.
+                let key = item.key();
+                let key_col = key_text(&key)?;
+                let kind_col = kind_text(key.kind());
+                let payload =
+                    serde_json::to_string(&StateItemRecord::from(item)).map_err(backend)?;
 
-            sqlx::query(
-                "INSERT INTO state_items (secret_id, state_key, kind, item, actor_id) \
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(&secret)
-            .bind(&key_col)
-            .bind(kind_col)
-            .bind(&payload)
-            .bind(&actor)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+                sqlx::query(
+                    "DELETE FROM state_items \
+                     WHERE secret_id = $1 AND state_key = $2 AND actor_id = $3",
+                )
+                .bind(&secret)
+                .bind(&key_col)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+
+                sqlx::query(
+                    "INSERT INTO state_items (secret_id, state_key, kind, item, actor_id) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(&secret)
+                .bind(&key_col)
+                .bind(kind_col)
+                .bind(&payload)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
 
             tx.commit().await.map_err(backend)?;
             Ok(())
@@ -159,6 +170,41 @@ impl DeRecStateStore for SqlStateStore {
             .map_err(backend)?;
 
             Ok(result.rows_affected() > 0)
+        })
+    }
+
+    fn remove_many(&mut self, secret_id: u64, keys: &[StateKey]) -> StateStoreFuture<'_, ()> {
+        let pool = self.pool.clone();
+        let secret = id_to_text(secret_id);
+        let actor = self.actor_id.clone();
+        let key_cols: Result<Vec<String>, StateStoreError> = keys.iter().map(key_text).collect();
+
+        Box::pin(async move {
+            let key_cols = key_cols?;
+            if key_cols.is_empty() {
+                return Ok(());
+            }
+
+            let mut tx = crate::repositories::begin_write(&pool)
+                .await
+                .map_err(backend)?;
+
+            // A key with no row deletes nothing: skipped, as the contract asks.
+            for key_col in &key_cols {
+                sqlx::query(
+                    "DELETE FROM state_items \
+                     WHERE secret_id = $1 AND state_key = $2 AND actor_id = $3",
+                )
+                .bind(&secret)
+                .bind(key_col)
+                .bind(&actor)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend)?;
+            }
+
+            tx.commit().await.map_err(backend)?;
+            Ok(())
         })
     }
 

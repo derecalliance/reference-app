@@ -7,7 +7,7 @@
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{Transport, TransportMode, TransportProtocol, UnpairAck};
+use super::{HelperFault, Transport, TransportMode, TransportProtocol, UnpairAck};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -140,10 +140,11 @@ pub struct ActorSettings {
 }
 
 impl ActorSettings {
-    /// Settings for a new actor, with a freshly drawn `replica_id`.
+    /// Settings for a new actor, with a freshly drawn `replica_id`. Never `0`,
+    /// which the protocol reserves as the absent value.
     pub fn fresh(timeout_secs: u32, unpair_ack: UnpairAck) -> Self {
         Self {
-            replica_id: rand::random::<u64>(),
+            replica_id: rand::Rng::gen_range(&mut rand::thread_rng(), 1..=u64::MAX),
             timeout_secs,
             unpair_ack,
         }
@@ -171,6 +172,8 @@ pub struct ActorListing {
     pub shared_key: Option<[u8; 32]>,
     /// Simulating offline.
     pub disabled: bool,
+    /// The failure it simulates; [`HelperFault::None`] for one behaving normally.
+    pub fault: HelperFault,
     /// The actor's protocol runs in a browser rather than on this backend.
     pub browser_managed: bool,
     /// When a browser-managed actor last drained its mailbox, as RFC 3339 UTC.
